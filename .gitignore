@@ -1,0 +1,21 @@
+# Compiled binaries
+/mini-xray-agent
+/mini-xray-agent.exe
+/mini-agent-shell
+/mini-agent-shell.exe
+*.exe
+*.out
+*.test
+/build/
+
+# Runtime / generated configs and certificates
+config.json
+config.generated.json
+topology.json
+users.json
+*.pem
+*.key
+*.crt
+*.sock
+*.csv
+*.log

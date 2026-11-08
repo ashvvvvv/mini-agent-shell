@@ -1,0 +1,210 @@
+package panelapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+type StringInt string
+
+func (s *StringInt) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err == nil {
+		*s = StringInt(text)
+		return nil
+	}
+	var n int
+	if err := json.Unmarshal(data, &n); err == nil {
+		*s = StringInt(strconv.Itoa(n))
+		return nil
+	}
+	return fmt.Errorf("expected string or integer")
+}
+
+func (s StringInt) String() string {
+	return string(s)
+}
+
+func (s StringInt) Uint64() uint64 {
+	v, _ := strconv.ParseUint(strings.TrimSpace(string(s)), 10, 64)
+	return v
+}
+
+type BaseConfig struct {
+	PushInterval any `json:"push_interval,omitempty"`
+	PullInterval any `json:"pull_interval,omitempty"`
+}
+
+type ECHConfig struct {
+	Enabled         bool    `json:"enabled,omitempty"`
+	Config          any     `json:"config,omitempty"`
+	QueryServerName *string `json:"query_server_name,omitempty"`
+	Key             string  `json:"key,omitempty"`
+	KeyPath         string  `json:"key_path,omitempty"`
+	ConfigPath      *string `json:"config_path,omitempty"`
+}
+
+type TLSSettings struct {
+	ServerName    string    `json:"server_name,omitempty"`
+	Dest          string    `json:"dest,omitempty"`
+	ServerPort    StringInt `json:"server_port,omitempty"`
+	PublicKey     string    `json:"public_key,omitempty"`
+	PrivateKey    string    `json:"private_key,omitempty"`
+	ShortID       string    `json:"short_id,omitempty"`
+	Mldsa65Seed   string    `json:"mldsa65Seed,omitempty"`
+	Xver          StringInt `json:"xver,omitempty"`
+	AllowInsecure bool      `json:"allow_insecure,omitempty"`
+	ECH           ECHConfig `json:"ech,omitempty"`
+}
+
+type EncryptionSettings struct {
+	Mode          string `json:"mode,omitempty"`
+	Ticket        string `json:"ticket,omitempty"`
+	ServerPadding string `json:"server_padding,omitempty"`
+	PrivateKey    string `json:"private_key,omitempty"`
+}
+
+type NodeConfig struct {
+	Protocol              string             `json:"protocol,omitempty"`
+	ListenIP              string             `json:"listen_ip,omitempty"`
+	ServerPort            int                `json:"server_port,omitempty"`
+	Network               string             `json:"network,omitempty"`
+	NetworkConfig         any                `json:"networkSettings,omitempty"`
+	NetworkSettings       any                `json:"network_settings,omitempty"`
+	TLS                   int                `json:"tls,omitempty"`
+	Flow                  string             `json:"flow,omitempty"`
+	Decryption            *string            `json:"decryption,omitempty"`
+	Encryption            string             `json:"encryption,omitempty"`
+	EncryptionSettings    EncryptionSettings `json:"encryption_settings,omitempty"`
+	TLSSettings           TLSSettings        `json:"tls_settings,omitempty"`
+	TLSSettingsBack       *TLSSettings       `json:"tlsSettings,omitempty"`
+	Version               int                `json:"version,omitempty"`
+	Host                  string             `json:"host,omitempty"`
+	ServerName            string             `json:"server_name,omitempty"`
+	UpMbps                int                `json:"up_mbps,omitempty"`
+	DownMbps              int                `json:"down_mbps,omitempty"`
+	IgnoreClientBandwidth bool               `json:"ignore_client_bandwidth,omitempty"`
+	Obfs                  string             `json:"obfs,omitempty"`
+	ObfsPassword          string             `json:"obfs-password,omitempty"`
+	BaseConfig            BaseConfig         `json:"base_config,omitempty"`
+}
+
+// EffectiveTLSSettings returns the populated TLSSettings regardless of whether
+// the panel encoded it under "tls_settings" or "tlsSettings".
+func (n NodeConfig) EffectiveTLSSettings() TLSSettings {
+	if n.TLSSettingsBack != nil && n.TLSSettings.ServerName == "" && n.TLSSettings.PrivateKey == "" {
+		return *n.TLSSettingsBack
+	}
+	return n.TLSSettings
+}
+
+// ResolveVLESSDecryption returns the Xray VLESS inbound decryption string.
+// It supports:
+//  1. Explicit `decryption` field if non-empty and not "none".
+//  2. Xboard's `encryption: "mlkem768x25519plus"` + `encryption_settings`
+//     assembled as `mlkem768x25519plus.<mode>.<ticket>[.<server_padding>].<private_key>`.
+//  3. Direct full decryption string passed in `encryption` (e.g. "mlkem768x25519plus.native.600s...").
+//  4. Default `"none"`.
+func (n NodeConfig) ResolveVLESSDecryption() (string, error) {
+	if n.Decryption != nil {
+		dec := strings.TrimSpace(*n.Decryption)
+		if dec != "" && dec != "none" {
+			return dec, nil
+		}
+	}
+	enc := strings.TrimSpace(n.Encryption)
+	if enc == "" || enc == "none" {
+		return "none", nil
+	}
+	if strings.HasPrefix(enc, "mlkem768x25519plus.") {
+		return enc, nil
+	}
+	switch enc {
+	case "mlkem768x25519plus":
+		es := n.EncryptionSettings
+		mode := strings.TrimSpace(es.Mode)
+		ticket := strings.TrimSpace(es.Ticket)
+		priv := strings.TrimSpace(es.PrivateKey)
+		if mode == "" || ticket == "" || priv == "" {
+			return "", fmt.Errorf("vless mlkem768x25519plus encryption requires mode, ticket, and private_key in encryption_settings")
+		}
+		parts := []string{"mlkem768x25519plus", mode, ticket}
+		if pad := strings.TrimSpace(es.ServerPadding); pad != "" {
+			parts = append(parts, pad)
+		}
+		parts = append(parts, priv)
+		return strings.Join(parts, "."), nil
+	default:
+		return "", fmt.Errorf("unsupported vless encryption method %q", enc)
+	}
+}
+
+func (c *Client) FetchNodeConfig(ctx context.Context) (NodeConfig, error) {
+	ep, err := c.endpoint("/api/v1/server/UniProxy/config")
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	resp, err := c.HTTP.do(ctx, "GET", ep, nil, nil)
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	if resp.StatusCode/100 != 2 {
+		var msg struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		_ = json.Unmarshal(resp.Body, &msg)
+		text := strings.TrimSpace(msg.Message)
+		if text == "" {
+			text = strings.TrimSpace(msg.Error)
+		}
+		if text != "" {
+			return NodeConfig{}, fmt.Errorf("panel api config status %s: %s", resp.Status, text)
+		}
+		return NodeConfig{}, fmt.Errorf("panel api config status %s", resp.Status)
+	}
+
+	cfg, err := decodeNodeConfig(json.RawMessage(resp.Body))
+	if err != nil {
+		return NodeConfig{}, err
+	}
+	return cfg, nil
+}
+
+func decodeNodeConfig(raw json.RawMessage) (NodeConfig, error) {
+	var cfg NodeConfig
+	if err := json.Unmarshal(raw, &cfg); err == nil && (cfg.Protocol != "" || cfg.ServerPort != 0) {
+		if cfg.TLSSettingsBack != nil && cfg.TLSSettings.ServerName == "" && cfg.TLSSettings.PrivateKey == "" {
+			cfg.TLSSettings = *cfg.TLSSettingsBack
+		}
+		return cfg, nil
+	}
+	var wrapped struct {
+		Data NodeConfig `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err != nil {
+		return NodeConfig{}, err
+	}
+	if wrapped.Data.Protocol == "" && wrapped.Data.ServerPort == 0 {
+		return NodeConfig{}, fmt.Errorf("panel api config response missing node config")
+	}
+	if wrapped.Data.TLSSettingsBack != nil && wrapped.Data.TLSSettings.ServerName == "" && wrapped.Data.TLSSettings.PrivateKey == "" {
+		wrapped.Data.TLSSettings = *wrapped.Data.TLSSettingsBack
+	}
+	return wrapped.Data, nil
+}
+
+func ProbeNodeConfig(ctx context.Context, baseURL, token, nodeID string) (string, NodeConfig, error) {
+	var lastErr error
+	for _, nodeType := range []string{"vless", "hysteria2", "hysteria"} {
+		cfg, err := NewClient(baseURL, token, nodeID, nodeType).FetchNodeConfig(ctx)
+		if err == nil {
+			return nodeType, cfg, nil
+		}
+		lastErr = err
+	}
+	return "", NodeConfig{}, fmt.Errorf("probe node config failed: %w", lastErr)
+}

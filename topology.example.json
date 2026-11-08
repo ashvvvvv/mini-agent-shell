@@ -1,0 +1,22 @@
+{
+  "nodes": [
+    {
+      "node_id": "21",
+      "node_type": "vless",
+      "outbound": {
+        "type": "shadowsocks",
+        "server": "198.51.100.10",
+        "server_port": 8388,
+        "method": "2022-blake3-aes-128-gcm",
+        "password": "replace-with-ss2022-key"
+      }
+    },
+    {
+      "node_id": "22",
+      "node_type": "hysteria",
+      "outbound": {
+        "type": "direct"
+      }
+    }
+  ]
+}
