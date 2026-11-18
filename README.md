@@ -19,14 +19,16 @@
 │   └── runtime_debug.go           # 可选 CSV 运行时诊断采样（Go Heap/Sys/Goroutines + Linux VmRSS/cgroup）
 ├── core/
 │   ├── engine.go                  # 【核心抽象边界】Engine、Driver、TrafficHook、BuildCapabilities 定义
-│   ├── user_delta.go              # 用户热更新增量计算 DiffUsers（区分认证变更 vs 仅限速变更）
-│   └── user_manager.go            # 用户名/UUID 映射为 user_<id>、单用户+节点级双向令牌桶管理
+│   ├── ir.go                      # 内核无关的配置中间表示（ConfigIR / InboundIR / OutboundIR / RouteRuleIR）
+│   ├── xboard.go                  # Xboard 面板配置拉取、Topology 组装与 ECDSA P-256 自签证书生成
+│   ├── user_delta.go              # 用户热更新增量计算 UserChanges（区分认证变更 vs 仅限速变更）
+│   └── user_manager.go            # UUID/密码/用户名统一映射为面板数字 ID 字符串、单用户+节点级双向令牌桶管理
 ├── core/xray/                     # 【Xray-core 内核驱动实现】
 │   ├── distro_base.go             # xray.Driver 实现与极简 Xray feature 注册（不含庞大内置模块）
 │   ├── engine.go                  # xray.Engine 生命周期、HandlerManager 增量 AddUser/RemoveUser 热更新
 │   ├── dispatcher.go              # HookedDispatcher：包装上游 DefaultDispatcher，注入统计、限速、16KB Pipe 限额与 CanSpliceCopy=3
 │   ├── config.go                  # 直接构造 Xray Protobuf 配置（兼容 Xray 原生 JSON 与 mini-sb-agent/sing-box 风格 JSON）
-│   ├── xboard_config.go           # 从 Xboard 面板配置生成单节点/双节点/Topology 配置及自签名证书
+│   ├── xboard_config.go           # 将通用 core.ConfigIR 序列化为 Xray JSON 格式（MarshalConfigIR）
 │   ├── protocol_vless_*.go        # 条件编译：VLESS 入站 + REALITY (mldsa65Seed) + ML-KEM-768 (mlkem768x25519plus)
 │   ├── protocol_hy2_*.go          # 条件编译：Hysteria2 入站 + salamander 混淆 + brutal 拥塞控制 + QUIC 窗口限额
 │   ├── protocol_ss_out_*.go       # 条件编译：Shadowsocks / SS2022 出站
@@ -54,16 +56,16 @@
 
 外壳（`cmd/mini-xray-agent`）只认识以下两个接口和一个钩子对象：
 
-1. **`core.Driver`（内核工厂与配置生成器）**：
+1. **`core.Driver`（内核工厂与配置编排翻译器）**：
    ```go
    type Driver interface {
        Name() string
        Capabilities() BuildCapabilities
+       MarshalConfig(ir ConfigIR) ([]byte, error)
        NewEngineFromFile(path string, tuning HY2Tuning, hook *TrafficHook) (Engine, error)
-       GenerateXboardConfig(ctx context.Context, opts XboardGenerateOptions) (string, error)
-       GenerateTopologyConfig(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string) error
    }
    ```
+   > Xboard 节点配置拉取、单/双节点与多节点 Topology 路由编排、以及 ECDSA P-256 自签 TLS 证书生成已统一收口至 [`core/xboard.go`](core/xboard.go) 并产出内核无关的 [`core.ConfigIR`](core/ir.go)；新内核只需实现 `MarshalConfig(ir ConfigIR)` 将中间表示翻译为目标内核配置即可，无需重复对接面板 API。
 2. **`core.Engine`（运行态内核实例）**：
    ```go
    type Engine interface {
@@ -77,17 +79,17 @@
    为兼容不同架构的代理内核，`TrafficHook` 同时提供两种拦截入口：
    - **模式 A：面向 `net.Conn` 的内核（如 `sing-box`、`mihomo`）**
      在内核路由连接时直接调用 `conn = hook.WrapConn(conn, inboundTag, rawUser)`。它会自动完成：
-     `rawUser -> user_<id>` 映射、`counter.NewConnCounter` 原子字节统计、节点级双向限速与用户级双向限速包装。
+     `rawUser -> "<id>"`（面板用户 ID 字符串）映射、`counter.NewConnCounter` 原子字节统计、节点级双向限速与用户级双向限速包装。
    - **模式 B：面向 `Buffer / Pipe / Link` 流的内核（如 `xray-core`）**
      在内核 Dispatcher 中调用 `hook.Storage(inboundTag, rawUser)` 获取 `*counter.TrafficStorage`，并调用 `hook.DirectionalLimiters(rawUser)` 获取 `(nodeRead, nodeWrite, userRead, userWrite *counter.RateLimiter)`，在 `buf.Reader` / `buf.Writer` 层按块计数与限速（详见 [`core/xray/dispatcher.go`](core/xray/dispatcher.go)）。
 
 ### 2. 如何新增或替换另一个内核（例如接入 `sing-box`）
 
-1. 新建包 `core/singbox/`，实现 `core.Driver` 与 `core.Engine`。
-2. 在用户热更新方法 `ApplyUsersByInbound` 中，直接调用外壳提供的 [`core.DiffUsers(oldUsers, newUsers)`](core/user_delta.go)：
-   - `diff.Changed()` 为 `false` 时直接跳过该入站，避免无意义的锁竞争或连接中断。
-   - 对仅修改 `SpeedLimit` 的用户，`DiffUsers` **不会**将其放入 `Removed` / `Added`（因为限速器由外置 `core.UserManager` 实时原子更新），从而保证修改限速不断流。
-3. 在 `cmd/mini-xray-agent/` 下通过构建标签切换 `activeDriver`（例如 `driver_xray.go` 使用 `//go:build !with_singbox`，新增 `driver_singbox.go` 使用 `//go:build with_singbox`）。
+1. 新建包 `core/singbox/`，实现 `core.Driver`（包括将 `core.ConfigIR` 转为目标配置格式的 `MarshalConfig`）与 `core.Engine`。
+2. 在用户热更新方法 `ApplyUsersByInbound` 中，直接调用外壳提供的 [`core.UserChanges(oldUsers, newUsers)`](core/user_delta.go) 获取 `(removed, added)`：
+   - 仅当认证凭据（UUID / Password / Name）发生增删改时，`removed` / `added` 才非空；无认证变更时直接跳过该入站，避免无意义的锁竞争或连接中断。
+   - 对仅修改 `SpeedLimit` 的用户，`UserChanges` **不会**将其放入 `removed` / `added`（因为限速器由外置 `core.UserManager` 实时原子更新），从而保证修改限速不断流。
+3. 在 `cmd/mini-xray-agent/` 下通过构建标签切换 `activeDriver`（当前 [`driver_xray.go`](cmd/mini-xray-agent/driver_xray.go) 使用 `//go:build !core_custom`，新增驱动文件使用 `//go:build core_custom` 编译即可替换）。
 
 ---
 
@@ -226,11 +228,11 @@ go build -trimpath -ldflags="-s -w" -tags 'minimal with_vless with_user_limit' -
 
 ## 流量统计与数据流契约
 
-1. **统一用户标识 (`user_<id>`)**：
-   - 面板下发的用户 `id`（例如 `123`）在内核与外置计数器中统一规范化为字符串键 `user_123`。
-   - [`core.UserManager`](core/user_manager.go) 同时维护 `user_123 -> user_123` 以及 `uuid -> user_123` 的映射，确保无论内核上报的是用户名还是 UUID，都能准确归集到同一用户。
+1. **统一用户标识 (`"<id>"` 数字 ID 字符串)**：
+   - 面板下发的用户 `id`（例如 `123`）在 `TrafficHook`、`/stats` 与面板 `PushTraffic` 上报中统一规范化为数字 ID 字符串 `"123"`；传入内核账号时默认将 `Name` 规范为 `"123"`、`Password` 在为空时回退为 `UUID`。
+   - [`core.UserManager`](core/user_manager.go) 同时维护 `id`、`UUID`、`Password` 与 `Name` 到 `"<id>"` 的映射，确保无论内核在会话上附带的是用户名、UUID 还是密码，都能准确归集到同一用户。
 2. **两阶段增量上报 (`SnapshotDelta` -> `CommitSnapshot`)**：
-   - [`panelapi.Syncer`](panelapi/sync.go) 每次同步时先调用 `SnapshotDelta()` 读取自上次已确认游标以来的增量字节数 `[rx, tx]`。
+   - [`panelapi.Syncer`](panelapi/sync.go) 每次同步时先调用 `SnapshotDelta()` 读取自上次已确认游标以来的增量字节数 `[up_bytes, down_bytes]`。
    - **只有当面板 `PushTraffic` 接口返回 HTTP 2xx 成功后**，才会调用 `CommitSnapshot()` 推进已提交游标；若网络抖动或面板报错，未提交的流量会自动保留到下一轮重试，**绝不丢账、绝不重复扣费**。
 3. **本地 `/stats` 与 `/health` 接口格式**：
    ```bash
@@ -241,7 +243,7 @@ go build -trimpath -ldflags="-s -w" -tags 'minimal with_vless with_user_limit' -
    # 健康检查（返回 200 OK "ok"）
    curl --unix-socket /tmp/mini-xray-agent.sock http://localhost/health
    ```
-   `/stats` 返回 JSON 格式为 `{ "<inboundTag>": { "user_<id>": [<rx_bytes>, <tx_bytes>] } }`。
+   `/stats` 返回 JSON 格式为 `{ "<inboundTag>": { "<id>": [<up_bytes>, <down_bytes>] } }`。
 
 ---
 

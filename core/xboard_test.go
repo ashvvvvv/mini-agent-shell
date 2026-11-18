@@ -1,0 +1,202 @@
+package core
+
+import (
+	"crypto/tls"
+	"encoding/pem"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"mini-xray-agent/panelapi"
+)
+
+func TestBuildSingleNodeIR_VLESSRealityAndMLKEM(t *testing.T) {
+	cfg := panelapi.NodeConfig{
+		Protocol:   "vless",
+		ListenIP:   "::",
+		ServerPort: 443,
+		Flow:       "xtls-rprx-vision",
+		Encryption: "mlkem768x25519plus",
+		EncryptionSettings: panelapi.EncryptionSettings{
+			Mode:          "native",
+			Ticket:        "600s",
+			ServerPadding: "100-111-1111",
+			PrivateKey:    "test-pq-key",
+		},
+		TLSSettings: panelapi.TLSSettings{
+			ServerName:  "www.microsoft.com",
+			Dest:        "www.microsoft.com",
+			ServerPort:  "443",
+			ShortID:     "1a2b3c4d",
+			PrivateKey:  "reality-priv-key",
+			Mldsa65Seed: "mldsa-seed-val",
+			Xver:        "1",
+		},
+	}
+
+	ir, err := BuildSingleNodeIR(cfg, XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "config.json")})
+	if err != nil {
+		t.Fatalf("BuildSingleNodeIR: %v", err)
+	}
+	if ir.FinalOutbound != "direct" {
+		t.Fatalf("FinalOutbound = %q, want direct", ir.FinalOutbound)
+	}
+	if len(ir.Inbounds) != 1 {
+		t.Fatalf("len(Inbounds) = %d, want 1", len(ir.Inbounds))
+	}
+	in := ir.Inbounds[0]
+	if in.Protocol != "vless" || in.Listen != "0.0.0.0" || in.Port != 443 {
+		t.Fatalf("unexpected inbound basics: %+v", in)
+	}
+	wantDec := "mlkem768x25519plus.native.600s.100-111-1111.test-pq-key"
+	if in.Decryption != wantDec {
+		t.Fatalf("Decryption = %q, want %q", in.Decryption, wantDec)
+	}
+	if in.Flow != "xtls-rprx-vision" {
+		t.Fatalf("Flow = %q, want xtls-rprx-vision", in.Flow)
+	}
+	if in.Reality == nil {
+		t.Fatal("Reality is nil")
+	}
+	if in.Reality.Dest != "www.microsoft.com:443" {
+		t.Fatalf("Reality.Dest = %q, want www.microsoft.com:443", in.Reality.Dest)
+	}
+	if in.Reality.Mldsa65Seed != "mldsa-seed-val" {
+		t.Fatalf("Reality.Mldsa65Seed = %q, want mldsa-seed-val", in.Reality.Mldsa65Seed)
+	}
+	if len(in.Reality.ShortIDs) != 1 || in.Reality.ShortIDs[0] != "1a2b3c4d" {
+		t.Fatalf("Reality.ShortIDs = %#v, want [1a2b3c4d]", in.Reality.ShortIDs)
+	}
+	if in.Reality.Xver != 1 {
+		t.Fatalf("Reality.Xver = %d, want 1", in.Reality.Xver)
+	}
+}
+
+func TestBuildSingleNodeIR_Hysteria2AndECDSACert(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := panelapi.NodeConfig{
+		Protocol:              "hysteria2",
+		ListenIP:              "127.0.0.1",
+		ServerPort:            8443,
+		Version:               2,
+		ServerName:            "hy2.example.com",
+		UpMbps:                150,
+		DownMbps:              300,
+		IgnoreClientBandwidth: true,
+		Obfs:                  "salamander",
+		ObfsPassword:          "pw123",
+	}
+
+	ir, err := BuildSingleNodeIR(cfg, XboardGenerateOptions{Out: filepath.Join(tmpDir, "config.json")})
+	if err != nil {
+		t.Fatalf("BuildSingleNodeIR: %v", err)
+	}
+	if len(ir.Inbounds) != 1 {
+		t.Fatalf("len(Inbounds) = %d, want 1", len(ir.Inbounds))
+	}
+	in := ir.Inbounds[0]
+	if in.Protocol != "hysteria2" || in.ObfsType != "salamander" || in.ObfsPassword != "pw123" {
+		t.Fatalf("unexpected hy2 inbound: %+v", in)
+	}
+	if in.UpMbps != 150 || in.DownMbps != 300 || !in.IgnoreClientBandwidth {
+		t.Fatalf("unexpected hy2 bandwidth fields: %+v", in)
+	}
+	if in.TLS == nil {
+		t.Fatal("TLS is nil")
+	}
+	wantCert := filepath.Join(tmpDir, "cert.pem")
+	wantKey := filepath.Join(tmpDir, "key.pem")
+	if in.TLS.CertPath != wantCert || in.TLS.KeyPath != wantKey {
+		t.Fatalf("cert/key = (%q, %q), want (%q, %q)", in.TLS.CertPath, in.TLS.KeyPath, wantCert, wantKey)
+	}
+	if _, err := tls.LoadX509KeyPair(in.TLS.CertPath, in.TLS.KeyPath); err != nil {
+		t.Fatalf("tls.LoadX509KeyPair failed: %v", err)
+	}
+	keyPEM, err := os.ReadFile(in.TLS.KeyPath)
+	if err != nil {
+		t.Fatalf("ReadFile key.pem: %v", err)
+	}
+	block, _ := pem.Decode(keyPEM)
+	if block == nil || block.Type != "EC PRIVATE KEY" {
+		t.Fatalf("unexpected private key PEM block: %#v", block)
+	}
+}
+
+func TestBuildTopologyConfigIR(t *testing.T) {
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "config.generated.json")
+
+	vlessNode := panelapi.NodeSpec{
+		NodeID:   "21",
+		NodeType: "vless",
+		Outbound: panelapi.OutboundSpec{
+			Type:       "shadowsocks",
+			Server:     "203.0.113.10",
+			ServerPort: 8388,
+			Method:     "2022-blake3-aes-128-gcm",
+			Password:   "ss-secret",
+		},
+	}
+	hy2Node := panelapi.NodeSpec{
+		NodeID:   "22",
+		NodeType: "hy2",
+		Outbound: panelapi.OutboundSpec{Type: "direct"},
+	}
+	topology := panelapi.Topology{Nodes: []panelapi.NodeSpec{vlessNode, hy2Node}}
+
+	nodeConfigs := map[string]panelapi.NodeConfig{
+		vlessNode.Key(): {
+			Protocol:   "vless",
+			ServerPort: 443,
+			TLSSettings: panelapi.TLSSettings{
+				ServerName: "www.microsoft.com",
+				PrivateKey: "reality-priv",
+			},
+		},
+		hy2Node.Key(): {
+			Protocol:   "hysteria2",
+			ServerPort: 8443,
+			Version:    2,
+			ServerName: "bing.com",
+		},
+	}
+
+	ir, err := BuildTopologyConfigIR(topology, nodeConfigs, outPath, "", "")
+	if err != nil {
+		t.Fatalf("BuildTopologyConfigIR: %v", err)
+	}
+	if ir.FinalOutbound != "block" {
+		t.Fatalf("FinalOutbound = %q, want block", ir.FinalOutbound)
+	}
+	if len(ir.Inbounds) != 2 {
+		t.Fatalf("len(Inbounds) = %d, want 2", len(ir.Inbounds))
+	}
+	hy2In := ir.Inbounds[1]
+	wantCert22 := filepath.Join(tmpDir, "cert-22.pem")
+	wantKey22 := filepath.Join(tmpDir, "key-22.pem")
+	if hy2In.TLS == nil || hy2In.TLS.CertPath != wantCert22 || hy2In.TLS.KeyPath != wantKey22 {
+		t.Fatalf("expected per-node hy2 cert paths (%q, %q), got %+v", wantCert22, wantKey22, hy2In.TLS)
+	}
+	if _, err := tls.LoadX509KeyPair(wantCert22, wantKey22); err != nil {
+		t.Fatalf("LoadX509KeyPair(node 22): %v", err)
+	}
+	if len(ir.Routes) != 2 {
+		t.Fatalf("len(Routes) = %d, want 2", len(ir.Routes))
+	}
+	if ir.Routes[0].InboundTag != "vless-21-in" || ir.Routes[0].OutboundTag != "node-vless-21-out" {
+		t.Fatalf("unexpected route[0]: %+v", ir.Routes[0])
+	}
+	if ir.Routes[1].InboundTag != "hy2-22-in" || ir.Routes[1].OutboundTag != "direct" {
+		t.Fatalf("unexpected route[1]: %+v", ir.Routes[1])
+	}
+	if len(ir.Outbounds) != 3 || ir.Outbounds[2].Protocol != "shadowsocks" || ir.Outbounds[2].Tag != "node-vless-21-out" {
+		t.Fatalf("unexpected outbounds: %+v", ir.Outbounds)
+	}
+
+	// Protocol mismatch check
+	nodeConfigs[vlessNode.Key()] = panelapi.NodeConfig{Protocol: "hysteria2", ServerPort: 443}
+	if _, err := BuildTopologyConfigIR(topology, nodeConfigs, outPath, "", ""); err == nil || !strings.Contains(err.Error(), "protocol mismatch") {
+		t.Fatalf("expected protocol mismatch error, got %v", err)
+	}
+}

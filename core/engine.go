@@ -1,7 +1,6 @@
 package core
 
 import (
-	"context"
 	"fmt"
 	"net"
 	"strings"
@@ -27,9 +26,8 @@ type Engine interface {
 type Driver interface {
 	Name() string
 	Capabilities() BuildCapabilities
+	MarshalConfig(ir ConfigIR) ([]byte, error)
 	NewEngineFromFile(path string, tuning HY2Tuning, hook *TrafficHook) (Engine, error)
-	GenerateXboardConfig(ctx context.Context, opts XboardGenerateOptions) (string, error)
-	GenerateTopologyConfig(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string) error
 }
 
 // XboardGenerateOptions holds core-agnostic parameters for generating a core

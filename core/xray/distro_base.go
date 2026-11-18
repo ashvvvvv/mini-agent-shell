@@ -1,11 +1,9 @@
 package xray
 
 import (
-	"context"
 	"strings"
 
 	"mini-xray-agent/core"
-	"mini-xray-agent/panelapi"
 
 	// Mandatory and minimal Xray features only.
 	// Deliberately excluded to keep binary size and RSS minimal:
@@ -44,16 +42,12 @@ func (Driver) Capabilities() core.BuildCapabilities {
 	return CurrentBuildCapabilities()
 }
 
+func (Driver) MarshalConfig(ir core.ConfigIR) ([]byte, error) {
+	return MarshalConfigIR(ir)
+}
+
 func (Driver) NewEngineFromFile(path string, tuning core.HY2Tuning, hook *core.TrafficHook) (core.Engine, error) {
 	return NewEngineFromFile(path, tuning, hook)
-}
-
-func (Driver) GenerateXboardConfig(ctx context.Context, opts core.XboardGenerateOptions) (string, error) {
-	return GenerateXboardConfig(ctx, opts)
-}
-
-func (Driver) GenerateTopologyConfig(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string) error {
-	return GenerateTopologyConfig(ctx, panelURL, panelToken, topology, out, certPath, keyPath)
 }
 
 func CurrentBuildCapabilities() core.BuildCapabilities {

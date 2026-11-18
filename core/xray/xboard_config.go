@@ -2,20 +2,11 @@ package xray
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
-	"math/big"
 	"net"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"mini-xray-agent/core"
 	"mini-xray-agent/panelapi"
@@ -27,273 +18,142 @@ func NormalizeNodeMode(v string) string {
 	return core.NormalizeNodeMode(v)
 }
 
+func EnsureSelfSignedCert(certPath, keyPath, serverName string) error {
+	return core.EnsureSelfSignedCert(certPath, keyPath, serverName)
+}
+
+func ValidateNodeProtocol(node panelapi.NodeSpec, cfg panelapi.NodeConfig) error {
+	return core.ValidateNodeProtocol(node, cfg)
+}
+
 func GenerateXboardConfig(ctx context.Context, opts XboardGenerateOptions) (string, error) {
-	mode := NormalizeNodeMode(opts.NodeMode)
-	if mode == "" || mode == "auto" {
-		mode = NormalizeNodeMode(opts.PanelNodeType)
-	}
-	if mode == "" || mode == "auto" {
-		mode = "vless"
-	}
-	var inbounds []any
-	switch mode {
-	case "vless":
-		id := firstNonEmpty(opts.VLESSNodeID, opts.PanelNodeID)
-		if id == "" {
-			return "", fmt.Errorf("vless mode requires --panel-node-id or --vless-node-id")
-		}
-		cfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, id, "vless").FetchNodeConfig(ctx)
-		if err != nil {
-			return "", err
-		}
-		inbound, err := InboundFromNodeConfig(cfg, opts, defaultListen(cfg.ListenIP))
-		if err != nil {
-			return "", err
-		}
-		inbounds = append(inbounds, inbound)
-	case "hy2":
-		id := firstNonEmpty(opts.HY2NodeID, opts.PanelNodeID)
-		if id == "" {
-			return "", fmt.Errorf("hy2 mode requires --panel-node-id or --hy2-node-id")
-		}
-		cfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, id, "hysteria").FetchNodeConfig(ctx)
-		if err != nil {
-			return "", err
-		}
-		inbound, err := InboundFromNodeConfig(cfg, opts, defaultListen(cfg.ListenIP))
-		if err != nil {
-			return "", err
-		}
-		inbounds = append(inbounds, inbound)
-	case "both":
-		vlessID := firstNonEmpty(opts.VLESSNodeID, opts.PanelNodeID)
-		hy2ID := opts.HY2NodeID
-		if vlessID == "" || hy2ID == "" {
-			return "", fmt.Errorf("both mode requires --vless-node-id and --hy2-node-id")
-		}
-		vlessCfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, vlessID, "vless").FetchNodeConfig(ctx)
-		if err != nil {
-			return "", fmt.Errorf("fetch vless node config: %w", err)
-		}
-		hy2Cfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, hy2ID, "hysteria").FetchNodeConfig(ctx)
-		if err != nil {
-			return "", fmt.Errorf("fetch hy2 node config: %w", err)
-		}
-		vlessInbound, err := InboundFromNodeConfig(vlessCfg, opts, defaultListen(vlessCfg.ListenIP))
-		if err != nil {
-			return "", err
-		}
-		hy2Inbound, err := InboundFromNodeConfig(hy2Cfg, opts, defaultListen(hy2Cfg.ListenIP))
-		if err != nil {
-			return "", err
-		}
-		inbounds = append(inbounds, vlessInbound, hy2Inbound)
-	default:
-		return "", fmt.Errorf("--node-mode must be vless, hy2, or both")
-	}
-	data, err := BuildXrayConfigFromInbounds(inbounds)
+	return core.GenerateXboardConfig(ctx, NewDriver(), opts)
+}
+
+func GenerateTopologyConfig(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string) error {
+	return core.GenerateTopologyConfig(ctx, NewDriver(), panelURL, panelToken, topology, out, certPath, keyPath)
+}
+
+func BuildXrayConfigFromNode(cfg panelapi.NodeConfig, opts XboardGenerateOptions) ([]byte, error) {
+	ir, err := core.BuildSingleNodeIR(cfg, opts)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(opts.Out), 0755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(opts.Out, data, 0600); err != nil {
-		return "", err
-	}
-	if opts.NodeTypeOutPath != "" {
-		if err := os.MkdirAll(filepath.Dir(opts.NodeTypeOutPath), 0755); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(opts.NodeTypeOutPath, []byte(mode+"\n"), 0600); err != nil {
-			return "", err
-		}
-	}
-	return mode, nil
+	return MarshalConfigIR(ir)
 }
 
-func defaultListen(listen string) string {
-	if listen == "" || listen == "::" {
-		return "0.0.0.0"
-	}
-	return listen
-}
+// MarshalConfigIR translates a core-agnostic ConfigIR into Xray-core JSON
+// matching the parser schema in core/xray/config.go.
+func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
+	logLevel := firstNonEmpty(ir.LogLevel, "warning")
 
-func BuildXrayConfigFromInbounds(inbounds []any) ([]byte, error) {
-	root := map[string]any{
-		"log":      map[string]any{"loglevel": "warning"},
-		"inbounds": inbounds,
-		"outbounds": []any{
+	inbounds := make([]any, 0, len(ir.Inbounds))
+	for _, in := range ir.Inbounds {
+		rendered, err := marshalInboundIR(in)
+		if err != nil {
+			return nil, err
+		}
+		inbounds = append(inbounds, rendered)
+	}
+
+	outbounds := make([]any, 0, len(ir.Outbounds))
+	if len(ir.Outbounds) == 0 {
+		outbounds = append(outbounds,
 			map[string]any{"protocol": "freedom", "tag": "direct"},
 			map[string]any{"protocol": "blackhole", "tag": "block"},
-		},
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"final":          "direct",
-		},
+		)
+	} else {
+		for _, out := range ir.Outbounds {
+			rendered, err := marshalOutboundIR(out)
+			if err != nil {
+				return nil, err
+			}
+			outbounds = append(outbounds, rendered)
+		}
+	}
+
+	routing := map[string]any{
+		"domainStrategy": "AsIs",
+		"final":          firstNonEmpty(ir.FinalOutbound, "direct"),
+	}
+	if len(ir.Routes) > 0 {
+		rules := make([]any, 0, len(ir.Routes))
+		for _, r := range ir.Routes {
+			rules = append(rules, map[string]any{
+				"type":        "field",
+				"inboundTag":  []string{r.InboundTag},
+				"outboundTag": r.OutboundTag,
+			})
+		}
+		routing["rules"] = rules
+	}
+
+	root := map[string]any{
+		"log":       map[string]any{"loglevel": logLevel},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"routing":   routing,
 	}
 	return json.MarshalIndent(root, "", "  ")
 }
 
-func BuildXrayConfigFromNode(cfg panelapi.NodeConfig, opts XboardGenerateOptions) ([]byte, error) {
-	inbound, err := InboundFromNodeConfig(cfg, opts, defaultListen(cfg.ListenIP))
-	if err != nil {
-		return nil, err
-	}
-	return BuildXrayConfigFromInbounds([]any{inbound})
-}
-
-func GenerateTopologyConfig(ctx context.Context, panelURL, panelToken string, topology panelapi.Topology, out, certPath, keyPath string) error {
-	if err := topology.Validate(); err != nil {
-		return err
-	}
-	var inbounds []any
-	outbounds := []any{
-		map[string]any{"protocol": "freedom", "tag": "direct"},
-		map[string]any{"protocol": "blackhole", "tag": "block"},
-	}
-	var rules []any
-	for _, node := range topology.Nodes {
-		cfg, err := panelapi.NewClient(panelURL, panelToken, node.NodeID, node.PanelNodeType()).FetchNodeConfig(ctx)
-		if err != nil {
-			return fmt.Errorf("fetch node %s: %w", node.Key(), err)
-		}
-		if err := ValidateNodeProtocol(node, cfg); err != nil {
-			return err
-		}
-		nodeOpts := XboardGenerateOptions{Out: out, CertPath: certPath, KeyPath: keyPath}
-		if len(topology.Nodes) > 1 && NormalizeNodeMode(node.NodeType) == "hy2" {
-			base := filepath.Dir(out)
-			nodeOpts.CertPath = filepath.Join(base, "cert-"+node.NodeID+".pem")
-			nodeOpts.KeyPath = filepath.Join(base, "key-"+node.NodeID+".pem")
-		}
-		inbound, err := InboundFromNodeConfig(cfg, nodeOpts, defaultListen(cfg.ListenIP))
-		if err != nil {
-			return fmt.Errorf("build node %s inbound: %w", node.Key(), err)
-		}
-		inbound["tag"] = node.InboundTag()
-		inbounds = append(inbounds, inbound)
-
-		outTag := node.OutboundTag()
-		switch strings.ToLower(strings.TrimSpace(node.Outbound.Type)) {
-		case "direct":
-			outTag = "direct"
-		case "shadowsocks", "ss":
-			outbounds = append(outbounds, OutboundFromNodeSpec(node))
-		}
-		rules = append(rules, map[string]any{
-			"type":        "field",
-			"inboundTag":  []string{node.InboundTag()},
-			"outboundTag": outTag,
-		})
-	}
-	root := map[string]any{
-		"log":       map[string]any{"loglevel": "warning"},
-		"inbounds":  inbounds,
-		"outbounds": outbounds,
-		"routing": map[string]any{
-			"domainStrategy": "AsIs",
-			"rules":          rules,
-			"final":          "block",
-		},
-	}
-	data, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(out), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(out, data, 0600)
-}
-
-func OutboundFromNodeSpec(node panelapi.NodeSpec) map[string]any {
-	return map[string]any{
-		"protocol": "shadowsocks",
-		"tag":      node.OutboundTag(),
-		"settings": map[string]any{
-			"servers": []any{
-				map[string]any{
-					"address":  node.Outbound.Server,
-					"port":     node.Outbound.ServerPort,
-					"method":   node.Outbound.Method,
-					"password": node.Outbound.Password,
-				},
-			},
-		},
-	}
-}
-
-func InboundFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions, listen string) (map[string]any, error) {
-	switch strings.ToLower(cfg.Protocol) {
+func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
+	switch strings.ToLower(strings.TrimSpace(in.Protocol)) {
 	case "vless":
-		return vlessInboundFromNodeConfig(cfg, listen)
+		return marshalVLESSInboundIR(in)
 	case "hysteria", "hysteria2":
-		if cfg.Version != 0 && cfg.Version != 2 {
-			return nil, fmt.Errorf("unsupported hysteria version %d", cfg.Version)
-		}
-		return hy2InboundFromNodeConfig(cfg, opts, listen)
+		return marshalHY2InboundIR(in)
 	default:
-		return nil, fmt.Errorf("unsupported node protocol %q", cfg.Protocol)
+		return nil, fmt.Errorf("unsupported inbound protocol %q", in.Protocol)
 	}
 }
 
-func vlessInboundFromNodeConfig(cfg panelapi.NodeConfig, listen string) (map[string]any, error) {
-	if cfg.ServerPort <= 0 {
-		return nil, fmt.Errorf("vless server_port is missing")
+func marshalVLESSInboundIR(in core.InboundIR) (map[string]any, error) {
+	if in.Reality == nil {
+		return nil, fmt.Errorf("vless inbound %q missing reality config", in.Tag)
 	}
-	tlsCfg := cfg.EffectiveTLSSettings()
-	if tlsCfg.PrivateKey == "" {
-		return nil, fmt.Errorf("vless reality private_key is missing")
-	}
-	decryption, err := cfg.ResolveVLESSDecryption()
-	if err != nil {
-		return nil, err
-	}
-	flow := cfg.Flow
-	if flow == "" && decryption == "none" {
-		flow = "xtls-rprx-vision"
-	}
-
-	serverName := firstNonEmpty(tlsCfg.ServerName, "www.microsoft.com")
-	destHost := firstNonEmpty(tlsCfg.Dest, serverName)
-	handshakePort := 443
-	if tlsCfg.ServerPort.String() != "" {
-		if p, err := strconv.Atoi(tlsCfg.ServerPort.String()); err == nil && p > 0 {
-			handshakePort = p
+	dest := in.Reality.Dest
+	if dest == "" && in.Reality.HandshakeHost != "" {
+		hp := in.Reality.HandshakePort
+		if hp <= 0 {
+			hp = 443
 		}
+		dest = net.JoinHostPort(in.Reality.HandshakeHost, strconv.Itoa(hp))
 	}
-	dest := net.JoinHostPort(destHost, strconv.Itoa(handshakePort))
-	shortIDs := []string{""}
-	if tlsCfg.ShortID != "" {
-		shortIDs = []string{tlsCfg.ShortID}
+	serverNames := in.Reality.ServerNames
+	if len(serverNames) == 0 && in.Reality.ServerName != "" {
+		serverNames = []string{in.Reality.ServerName}
 	}
-
+	shortIDs := in.Reality.ShortIDs
+	if len(shortIDs) == 0 {
+		shortIDs = []string{""}
+	}
 	realitySettings := map[string]any{
 		"show":        false,
 		"dest":        dest,
-		"xver":        tlsCfg.Xver.Uint64(),
-		"serverNames": []string{serverName},
-		"privateKey":  tlsCfg.PrivateKey,
+		"xver":        in.Reality.Xver,
+		"serverNames": serverNames,
+		"privateKey":  in.Reality.PrivateKey,
 		"shortIds":    shortIDs,
 	}
-	if tlsCfg.Mldsa65Seed != "" {
-		realitySettings["mldsa65Seed"] = tlsCfg.Mldsa65Seed
+	if in.Reality.Mldsa65Seed != "" {
+		realitySettings["mldsa65Seed"] = in.Reality.Mldsa65Seed
 	}
 
+	decryption := firstNonEmpty(in.Decryption, "none")
 	settings := map[string]any{
 		"clients":    []any{},
 		"decryption": decryption,
 	}
-	if flow != "" {
-		settings["flow"] = flow
+	if in.Flow != "" {
+		settings["flow"] = in.Flow
 	}
 
 	return map[string]any{
-		"tag":      "vless-in",
+		"tag":      firstNonEmpty(in.Tag, "vless-in"),
 		"protocol": "vless",
-		"listen":   listen,
-		"port":     cfg.ServerPort,
+		"listen":   core.DefaultListen(in.Listen),
+		"port":     in.Port,
 		"settings": settings,
 		"streamSettings": map[string]any{
 			"network":         "tcp",
@@ -303,38 +163,24 @@ func vlessInboundFromNodeConfig(cfg panelapi.NodeConfig, listen string) (map[str
 	}, nil
 }
 
-func hy2InboundFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions, listen string) (map[string]any, error) {
-	if cfg.ServerPort <= 0 {
-		return nil, fmt.Errorf("hysteria2 server_port is missing")
+func marshalHY2InboundIR(in core.InboundIR) (map[string]any, error) {
+	if in.TLS == nil {
+		return nil, fmt.Errorf("hysteria2 inbound %q missing tls config", in.Tag)
 	}
-	outDir := filepath.Dir(opts.Out)
-	if outDir == "" {
-		outDir = "."
+	alpn := in.TLS.ALPN
+	if len(alpn) == 0 {
+		alpn = []string{"h3"}
 	}
-	certPath := opts.CertPath
-	if certPath == "" {
-		certPath = filepath.Join(outDir, "cert.pem")
-	}
-	keyPath := opts.KeyPath
-	if keyPath == "" {
-		keyPath = filepath.Join(outDir, "key.pem")
-	}
-	tlsCfg := cfg.EffectiveTLSSettings()
-	serverName := firstNonEmpty(cfg.ServerName, tlsCfg.ServerName, "bing.com")
-	if err := EnsureSelfSignedCert(certPath, keyPath, serverName); err != nil {
-		return nil, err
-	}
-
 	streamSettings := map[string]any{
 		"network":  "hysteria",
 		"security": "tls",
 		"tlsSettings": map[string]any{
-			"serverName": serverName,
-			"alpn":       []string{"h3"},
+			"serverName": in.TLS.ServerName,
+			"alpn":       alpn,
 			"certificates": []any{
 				map[string]any{
-					"certificateFile": certPath,
-					"keyFile":         keyPath,
+					"certificateFile": in.TLS.CertPath,
+					"keyFile":         in.TLS.KeyPath,
 				},
 			},
 		},
@@ -344,32 +190,32 @@ func hy2InboundFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOption
 	}
 
 	var finalmask map[string]any
-	if cfg.Obfs != "" && cfg.ObfsPassword != "" {
+	if in.ObfsType != "" && in.ObfsPassword != "" {
 		finalmask = map[string]any{
 			"udp": []any{
 				map[string]any{
-					"type":     cfg.Obfs,
-					"settings": map[string]any{"password": cfg.ObfsPassword},
+					"type":     in.ObfsType,
+					"settings": map[string]any{"password": in.ObfsPassword},
 				},
 			},
 		}
 	}
-	if cfg.UpMbps > 0 || cfg.DownMbps > 0 || cfg.IgnoreClientBandwidth {
+	if in.UpMbps > 0 || in.DownMbps > 0 || in.IgnoreClientBandwidth {
 		if finalmask == nil {
 			finalmask = map[string]any{}
 		}
 		congestion := "brutal"
-		if cfg.IgnoreClientBandwidth && cfg.UpMbps > 0 {
+		if in.IgnoreClientBandwidth && in.UpMbps > 0 {
 			congestion = "force-brutal"
 		}
 		qp := map[string]any{
 			"congestion": congestion,
 		}
-		if cfg.UpMbps > 0 {
-			qp["brutalUp"] = fmt.Sprintf("%d mbps", cfg.UpMbps)
+		if in.UpMbps > 0 {
+			qp["brutalUp"] = fmt.Sprintf("%d mbps", in.UpMbps)
 		}
-		if cfg.DownMbps > 0 {
-			qp["brutalDown"] = fmt.Sprintf("%d mbps", cfg.DownMbps)
+		if in.DownMbps > 0 {
+			qp["brutalDown"] = fmt.Sprintf("%d mbps", in.DownMbps)
 		}
 		finalmask["quicParams"] = qp
 	}
@@ -377,105 +223,57 @@ func hy2InboundFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOption
 		streamSettings["finalmask"] = finalmask
 	}
 
-	in := map[string]any{
-		"tag":      "hy2-in",
+	out := map[string]any{
+		"tag":      firstNonEmpty(in.Tag, "hy2-in"),
 		"protocol": "hysteria",
-		"listen":   listen,
-		"port":     cfg.ServerPort,
+		"listen":   core.DefaultListen(in.Listen),
+		"port":     in.Port,
 		"settings": map[string]any{
 			"version": 2,
 			"clients": []any{},
 		},
 		"streamSettings": streamSettings,
 	}
-	if cfg.UpMbps > 0 {
-		in["up_mbps"] = cfg.UpMbps
+	if in.UpMbps > 0 {
+		out["up_mbps"] = in.UpMbps
 	}
-	if cfg.DownMbps > 0 {
-		in["down_mbps"] = cfg.DownMbps
+	if in.DownMbps > 0 {
+		out["down_mbps"] = in.DownMbps
 	}
-	if cfg.IgnoreClientBandwidth {
-		in["ignore_client_bandwidth"] = true
+	if in.IgnoreClientBandwidth {
+		out["ignore_client_bandwidth"] = true
 	}
-	return in, nil
+	return out, nil
 }
 
-func EnsureSelfSignedCert(certPath, keyPath, serverName string) error {
-	if certPath == "" || keyPath == "" {
-		return fmt.Errorf("cert/key path is empty")
+func marshalOutboundIR(out core.OutboundIR) (map[string]any, error) {
+	switch strings.ToLower(strings.TrimSpace(out.Protocol)) {
+	case "direct", "freedom":
+		return map[string]any{
+			"protocol": "freedom",
+			"tag":      firstNonEmpty(out.Tag, "direct"),
+		}, nil
+	case "block", "blackhole":
+		return map[string]any{
+			"protocol": "blackhole",
+			"tag":      firstNonEmpty(out.Tag, "block"),
+		}, nil
+	case "shadowsocks", "ss":
+		return map[string]any{
+			"protocol": "shadowsocks",
+			"tag":      out.Tag,
+			"settings": map[string]any{
+				"servers": []any{
+					map[string]any{
+						"address":  out.Server,
+						"port":     out.Port,
+						"method":   out.Method,
+						"password": out.Password,
+					},
+				},
+			},
+		}, nil
+	default:
+		return nil, fmt.Errorf("unsupported outbound protocol %q", out.Protocol)
 	}
-	if _, err := os.Stat(certPath); err == nil {
-		if _, err := os.Stat(keyPath); err == nil {
-			return nil
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(certPath), 0755); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0755); err != nil {
-		return err
-	}
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		return err
-	}
-	serialNum, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return err
-	}
-	now := time.Now()
-	tpl := x509.Certificate{
-		SerialNumber: serialNum,
-		Subject:      pkix.Name{CommonName: serverName},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.AddDate(10, 0, 0),
-		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	if ip := net.ParseIP(serverName); ip != nil {
-		tpl.IPAddresses = []net.IP{ip}
-	} else {
-		tpl.DNSNames = []string{serverName}
-	}
-	der, err := x509.CreateCertificate(rand.Reader, &tpl, &tpl, &key.PublicKey, key)
-	if err != nil {
-		return err
-	}
-	certFile, err := os.OpenFile(certPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	if err := pem.Encode(certFile, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
-		certFile.Close()
-		return err
-	}
-	if err := certFile.Close(); err != nil {
-		return err
-	}
-	keyFile, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	if err := pem.Encode(keyFile, &pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}); err != nil {
-		keyFile.Close()
-		return err
-	}
-	return keyFile.Close()
-}
-
-func ValidateNodeProtocol(node panelapi.NodeSpec, cfg panelapi.NodeConfig) error {
-	norm := func(p string) string {
-		switch strings.ToLower(strings.TrimSpace(p)) {
-		case "vless", "vless-reality", "reality":
-			return "vless"
-		case "hy2", "hysteria", "hysteria2":
-			return "hysteria"
-		default:
-			return strings.ToLower(strings.TrimSpace(p))
-		}
-	}
-	if norm(node.NodeType) != norm(cfg.Protocol) {
-		return fmt.Errorf("node %s protocol mismatch: topology specifies %q but panel returned %q", node.NodeID, node.NodeType, cfg.Protocol)
-	}
-	return nil
 }

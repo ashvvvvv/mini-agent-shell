@@ -195,7 +195,7 @@ func runXboardGenerateConfig(args []string) int {
 	if opts.NodeMode == "" {
 		opts.NodeMode = "vless"
 	}
-	mode, err := activeDriver.GenerateXboardConfig(context.Background(), opts)
+	mode, err := core.GenerateXboardConfig(context.Background(), activeDriver, opts)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -284,7 +284,7 @@ func main() {
 		if *panelURL == "" || *panelToken == "" {
 			log.Fatal("-topology requires -panel-url and -panel-token")
 		}
-		if err := activeDriver.GenerateTopologyConfig(ctx, *panelURL, *panelToken, topology, *config, *topologyCert, *topologyKey); err != nil {
+		if err := core.GenerateTopologyConfig(ctx, activeDriver, *panelURL, *panelToken, topology, *config, *topologyCert, *topologyKey); err != nil {
 			log.Fatal(err)
 		}
 		log.Printf("topology mode (%s): %d node(s), config generated at %s", activeDriver.Name(), len(topologyNodes), *config)

@@ -1,0 +1,72 @@
+package core
+
+// ConfigIR is the core-agnostic configuration Intermediate Representation produced
+// from Xboard/UniProxy node metadata and topology definitions. Core drivers only
+// translate ConfigIR into their native configuration format via Driver.MarshalConfig.
+type ConfigIR struct {
+	LogLevel      string        `json:"log_level,omitempty"`
+	Inbounds      []InboundIR   `json:"inbounds"`
+	Outbounds     []OutboundIR  `json:"outbounds"`
+	Routes        []RouteRuleIR `json:"routes,omitempty"`
+	FinalOutbound string        `json:"final_outbound"`
+}
+
+// InboundIR describes a single normalized inbound listener (currently "vless" or "hysteria2").
+type InboundIR struct {
+	Tag      string `json:"tag"`
+	Protocol string `json:"protocol"`
+	Listen   string `json:"listen"`
+	Port     int    `json:"port"`
+
+	// VLESS fields
+	Flow       string     `json:"flow,omitempty"`
+	Decryption string     `json:"decryption,omitempty"`
+	Reality    *RealityIR `json:"reality,omitempty"`
+
+	// Hysteria2 fields
+	TLS                   *TLSIR `json:"tls,omitempty"`
+	UpMbps                int    `json:"up_mbps,omitempty"`
+	DownMbps              int    `json:"down_mbps,omitempty"`
+	IgnoreClientBandwidth bool   `json:"ignore_client_bandwidth,omitempty"`
+	ObfsType              string `json:"obfs_type,omitempty"`
+	ObfsPassword          string `json:"obfs_password,omitempty"`
+}
+
+// RealityIR holds normalized REALITY TLS camouflage parameters.
+type RealityIR struct {
+	Dest          string   `json:"dest"`
+	HandshakeHost string   `json:"handshake_host"`
+	HandshakePort int      `json:"handshake_port"`
+	Xver          uint64   `json:"xver,omitempty"`
+	ServerName    string   `json:"server_name"`
+	ServerNames   []string `json:"server_names"`
+	PrivateKey    string   `json:"private_key"`
+	ShortIDs      []string `json:"short_ids"`
+	Mldsa65Seed   string   `json:"mldsa65_seed,omitempty"`
+}
+
+// TLSIR holds standard TLS certificate and ALPN parameters.
+type TLSIR struct {
+	ServerName string   `json:"server_name"`
+	ALPN       []string `json:"alpn,omitempty"`
+	CertPath   string   `json:"cert_path"`
+	KeyPath    string   `json:"key_path"`
+}
+
+// OutboundIR describes a normalized outbound ("direct", "block", or "shadowsocks").
+type OutboundIR struct {
+	Tag        string `json:"tag"`
+	Protocol   string `json:"protocol"`
+	Server     string `json:"server,omitempty"`
+	Port       int    `json:"port,omitempty"`
+	Method     string `json:"method,omitempty"`
+	Password   string `json:"password,omitempty"`
+	Plugin     string `json:"plugin,omitempty"`
+	PluginOpts string `json:"plugin_opts,omitempty"`
+}
+
+// RouteRuleIR maps traffic arriving on InboundTag to OutboundTag.
+type RouteRuleIR struct {
+	InboundTag  string `json:"inbound_tag"`
+	OutboundTag string `json:"outbound_tag"`
+}
