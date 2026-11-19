@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
@@ -34,6 +35,23 @@ func loadLocalUsers(path string) ([]panelapi.User, error) {
 		return nil, err
 	}
 	return panelapi.ParseUsers(data)
+}
+
+func redactUpstreamURL(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || strings.EqualFold(v, "direct") {
+		return "direct"
+	}
+	u, err := url.Parse(v)
+	if err != nil {
+		return "<invalid>"
+	}
+	if u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			u.User = url.UserPassword(u.User.Username(), "***")
+		}
+	}
+	return u.String()
 }
 
 // statsPoller debounces on-demand PollStats calls from /stats queries so rapid
@@ -273,7 +291,9 @@ func main() {
 	execStart := flag.String("exec-start", "", "optional command to start the external binary if not managed by systemd")
 	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode")
 	inboundTag := flag.String("inbound-tag", "", "optional inbound tag override for traffic stats attribution")
-	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress rate-limiting proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps > 0)")
+	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress control proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps, -upstream, or -egress-user-passthrough is set)")
+	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
+	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (injects $USER for patched mita)")
 	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
@@ -294,11 +314,14 @@ func main() {
 	debugRuntimeLog := flag.String("debug-runtime-log", "", "optional CSV path for runtime/cgroup diagnostics")
 	debugRuntimeEvery := flag.Duration("debug-runtime-every", time.Second, "runtime diagnostics sampling interval")
 	scavengeEvery := flag.Duration("scavenge-every", 0, "periodically return free heap pages to the OS; 0 disables")
+	procs := flag.Int("procs", 1, "Go GOMAXPROCS thread limit (0 keeps Go default NumCPU; overridden by GOMAXPROCS env)")
 	memLimitMB := flag.Int("mem-limit-mb", 32, "Go runtime soft memory limit (GOMEMLIMIT) in MiB; 0 disables")
 	gcPercent := flag.Int("gc-percent", 50, "Go GC target percentage (GOGC); 0 keeps Go default")
 	flag.Parse()
 
-	runtime.GOMAXPROCS(1)
+	if *procs > 0 && os.Getenv("GOMAXPROCS") == "" {
+		runtime.GOMAXPROCS(*procs)
+	}
 	if *gcPercent > 0 && os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(*gcPercent)
 	}
@@ -314,6 +337,10 @@ func main() {
 	resolvedNodeType := strings.TrimSpace(*panelNodeType)
 	if resolvedNodeType == "" {
 		resolvedNodeType = driver.DefaultNodeType()
+	}
+	resolvedInboundTag := strings.TrimSpace(*inboundTag)
+	if resolvedInboundTag == "" {
+		resolvedInboundTag = driver.DefaultInboundTag()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -364,26 +391,31 @@ func main() {
 	userManager := core.NewUserManagerWithOptions(*nodeRateMbps, caps.UserRateLimit)
 	h := core.NewTrafficHook(userManager)
 
-	// Start pure-stdlib local SOCKS5 egress rate-limiting proxy when node rate
-	// limiting or -egress-listen is requested.
+	// Start pure-stdlib local SOCKS5 egress control & rate-limiting hub when
+	// node rate limiting, chained upstream, per-UUID passthrough, or explicit
+	// -egress-listen is requested.
 	var egressSrv *egress.Server
 	var egressEndpoint *core.EgressEndpoint
-	if *nodeRateMbps > 0 || strings.TrimSpace(*egressListen) != "" {
+	if *nodeRateMbps > 0 || strings.TrimSpace(*egressListen) != "" || strings.TrimSpace(*upstream) != "" || *egressUserPassthrough {
 		listen := strings.TrimSpace(*egressListen)
 		if listen == "" {
 			listen = "127.0.0.1:0"
 		}
 		egressSrv, err = egress.StartServer(egress.Options{
-			ListenAddr:     listen,
-			RequireAuth:    true,
-			InboundTag:     *inboundTag,
-			AccountTraffic: false, // per-UUID bytes come directly from the core adapter's PollStats
+			ListenAddr:          listen,
+			UpstreamURL:         *upstream,
+			RequireAuth:         true,
+			AllowDynamicUsers:   *egressUserPassthrough,
+			AccountDynamicUsers: *egressUserPassthrough,
+			InboundTag:          resolvedInboundTag,
+			AccountTraffic:      false, // static mode relies on core adapter's PollStats; dynamic mode uses AccountDynamicUsers
 		}, h)
 		if err != nil {
 			log.Fatal(err)
 		}
 		egressEndpoint = egressSrv.Endpoint()
-		log.Printf("local egress rate-limiting socks5 proxy listening on %s (node_rate_mbps=%d)", egressSrv.Addr(), *nodeRateMbps)
+		log.Printf("local egress socks5 hub listening on %s (upstream=%s node_rate_mbps=%d user_passthrough=%v)",
+			egressSrv.Addr(), redactUpstreamURL(*upstream), *nodeRateMbps, *egressUserPassthrough)
 	}
 
 	hy2TuningEnabled := *hy2UpMbps > 0 || *hy2DownMbps > 0 || *hy2IgnoreClientBandwidth || *hy2BrutalDebug
@@ -391,7 +423,7 @@ func main() {
 		ConfigPath:  configPath,
 		BinaryPath:  *coreBin,
 		ExecStart:   *execStart,
-		InboundTag:  *inboundTag,
+		InboundTag:  resolvedInboundTag,
 		EgressProxy: egressEndpoint,
 		HY2Tuning: core.HY2Tuning{
 			Enabled:               hy2TuningEnabled,

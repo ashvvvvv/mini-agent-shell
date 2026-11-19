@@ -1,0 +1,22 @@
+diff --git a/pkg/socks5/handler.go b/pkg/socks5/handler.go
+index 1111111..2222222 100644
+--- a/pkg/socks5/handler.go
++++ b/pkg/socks5/handler.go
+@@ -198,10 +198,16 @@ func (s *Server) handleForwarding(req *model.Request, proxyConn net.Conn, proxy
+ 	auth := proxy.GetSocks5Authentication()
+ 	var credential *Credential
+ 	if auth != nil && auth.GetUser() != "" && auth.GetPassword() != "" {
++		user := auth.GetUser()
++		if user == "$USER" {
++			if userCtx, ok := proxyConn.(apicommon.UserContext); ok && userCtx.UserName() != "" {
++				user = userCtx.UserName()
++			}
++		}
+ 		credential = &Credential{
+-			User:     auth.GetUser(),
++			User:     user,
+ 			Password: auth.GetPassword(),
+ 		}
+ 	}
+ 	common.SetReadTimeout(egressConn, s.config.HandshakeTimeout)
+ 	err = clientNegotiateAuthentication(egressConn, credential)

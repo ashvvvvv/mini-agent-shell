@@ -24,6 +24,7 @@ type RateLimiter struct {
 	last     time.Time
 	disabled bool
 	closed   bool
+	closers  map[io.Closer]struct{}
 }
 
 func NewRateLimiter(bytesPerSecond int64) *RateLimiter {
@@ -58,12 +59,53 @@ func (l *RateLimiter) Close() {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.closed = true
 	l.disabled = true
 	l.rate = 0
 	l.burst = 0
 	l.tokens = 0
+	closers := l.closers
+	l.closers = nil
+	l.mu.Unlock()
+	for c := range closers {
+		_ = c.Close()
+	}
+}
+
+// Track registers a closer (such as an active TCP/UDP connection) to be closed
+// immediately when this limiter is permanently closed (e.g. user deleted/banned).
+// Zero extra goroutines are spawned. Call the returned untrack func on exit.
+func (l *RateLimiter) Track(c io.Closer) func() {
+	if l == nil || c == nil {
+		return func() {}
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = c.Close()
+		return func() {}
+	}
+	if l.closers == nil {
+		l.closers = make(map[io.Closer]struct{})
+	}
+	l.closers[c] = struct{}{}
+	l.mu.Unlock()
+	return func() {
+		l.mu.Lock()
+		delete(l.closers, c)
+		l.mu.Unlock()
+	}
+}
+
+// Active reports whether this limiter is currently enforcing a positive byte rate.
+func (l *RateLimiter) Active() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	active := !l.closed && !l.disabled && l.rate > 0
+	l.mu.Unlock()
+	return active
 }
 
 func (l *RateLimiter) Closed() bool {

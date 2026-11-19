@@ -40,6 +40,10 @@ func (Driver) DefaultNodeType() string {
 	return "mieru"
 }
 
+func (Driver) DefaultInboundTag() string {
+	return "mieru-in"
+}
+
 func (Driver) Capabilities() core.BuildCapabilities {
 	return core.BuildCapabilities{
 		BuildID:        "sidecar-mita",
@@ -171,9 +175,13 @@ func (e *Engine) Start() error {
 
 	// 4. Seed baseline metrics on attach so historical lifetime bytes in mita
 	//    from before mini-agent-shell attached are not double-billed.
-	if rawMetrics, _, err := e.runner.Run(ctx, e.bin, "get", "metrics"); err == nil {
-		if initial, err := ParseMetricsJSON(rawMetrics); err == nil {
-			e.tracker.Seed(initial)
+	//    Skip when egress user-passthrough is active because egress/socks5
+	//    directly accounts per-UUID bytes into TrafficHook.
+	if e.opts.EgressProxy == nil || !e.opts.EgressProxy.UserPassthrough {
+		if rawMetrics, _, err := e.runner.Run(ctx, e.bin, "get", "metrics"); err == nil {
+			if initial, err := ParseMetricsJSON(rawMetrics); err == nil {
+				e.tracker.Seed(initial)
+			}
 		}
 	}
 
@@ -272,7 +280,12 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 
 // PollStats pulls per-user cumulative counters via `mita get metrics` and adds
 // monotonic deltas into TrafficHook for Xboard reporting and /stats queries.
+// In egress user-passthrough mode, per-UUID bytes are accounted directly in
+// egress/socks5, so PollStats is a no-op to prevent double-counting.
 func (e *Engine) PollStats(ctx context.Context) error {
+	if e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough {
+		return nil
+	}
 	raw, _, err := e.runner.Run(ctx, e.bin, "get", "metrics")
 	if err != nil {
 		return err

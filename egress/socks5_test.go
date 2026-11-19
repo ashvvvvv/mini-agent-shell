@@ -5,17 +5,18 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"mini-agent-shell/core"
+	"mini-agent-shell/panelapi"
 )
 
-func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
-	// Start TCP echo target.
+func startEchoServers(t *testing.T) (*net.TCPAddr, *net.UDPAddr, func()) {
+	t.Helper()
 	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tcpLn.Close()
 	go func() {
 		for {
 			c, err := tcpLn.Accept()
@@ -30,12 +31,11 @@ func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
 	}()
 	tcpTarget := tcpLn.Addr().(*net.TCPAddr)
 
-	// Start UDP echo target.
 	udpTargetConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
+		_ = tcpLn.Close()
 		t.Fatal(err)
 	}
-	defer udpTargetConn.Close()
 	go func() {
 		buf := make([]byte, 2048)
 		for {
@@ -47,6 +47,81 @@ func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
 		}
 	}()
 	udpTarget := udpTargetConn.LocalAddr().(*net.UDPAddr)
+
+	cleanup := func() {
+		_ = tcpLn.Close()
+		_ = udpTargetConn.Close()
+	}
+	return tcpTarget, udpTarget, cleanup
+}
+
+func dialSocks5WithCreds(t *testing.T, addr, user, pass string) (net.Conn, byte) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial socks5 %s: %v", addr, err)
+	}
+	if _, err := c.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		_ = c.Close()
+		t.Fatal(err)
+	}
+	var methodResp [2]byte
+	if _, err := io.ReadFull(c, methodResp[:]); err != nil || methodResp[1] != 0x02 {
+		_ = c.Close()
+		t.Fatalf("unexpected methodResp: %v, err=%v", methodResp, err)
+	}
+	authBuf := append([]byte{0x01, byte(len(user))}, []byte(user)...)
+	authBuf = append(authBuf, byte(len(pass)))
+	authBuf = append(authBuf, []byte(pass)...)
+	if _, err := c.Write(authBuf); err != nil {
+		_ = c.Close()
+		t.Fatal(err)
+	}
+	var authResp [2]byte
+	if _, err := io.ReadFull(c, authResp[:]); err != nil {
+		_ = c.Close()
+		t.Fatalf("read authResp: %v", err)
+	}
+	return c, authResp[1]
+}
+
+func socks5Connect(t *testing.T, c net.Conn, target *net.TCPAddr) {
+	t.Helper()
+	ip4 := target.IP.To4()
+	req := []byte{0x05, 0x01, 0x00, 0x01, ip4[0], ip4[1], ip4[2], ip4[3], byte(target.Port >> 8), byte(target.Port)}
+	if _, err := c.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	var rep [10]byte
+	if _, err := io.ReadFull(c, rep[:]); err != nil || rep[1] != 0x00 {
+		t.Fatalf("connect reply failed: %v err=%v", rep, err)
+	}
+}
+
+func socks5UDPAssociate(t *testing.T, c net.Conn) *net.UDPAddr {
+	t.Helper()
+	udpReq := []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	if _, err := c.Write(udpReq); err != nil {
+		t.Fatal(err)
+	}
+	var udpRep [10]byte
+	if _, err := io.ReadFull(c, udpRep[:]); err != nil || udpRep[1] != 0x00 {
+		t.Fatalf("udp associate reply failed: %v err=%v", udpRep, err)
+	}
+	relayPort := int(binary.BigEndian.Uint16(udpRep[8:10]))
+	return &net.UDPAddr{IP: net.IP(udpRep[4:8]), Port: relayPort}
+}
+
+func buildTestUDPDatagram(target *net.UDPAddr, payload []byte) []byte {
+	buf := make([]byte, maxUDPHeaderLen+len(payload))
+	hdrLen := writeSocks5UDPHeaderInPlace(buf[:maxUDPHeaderLen], target)
+	copy(buf[maxUDPHeaderLen:], payload)
+	return buf[maxUDPHeaderLen-hdrLen:]
+}
+
+func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
+	tcpTarget, udpTarget, cleanup := startEchoServers(t)
+	defer cleanup()
 
 	userMgr := core.NewUserManager(100)
 	hook := core.NewTrafficHook(userMgr)
@@ -63,43 +138,14 @@ func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
 	defer srv.Close()
 	ep := srv.Endpoint()
 
-	// Helper to dial + authenticate to SOCKS5 server.
-	dialAuthed := func() net.Conn {
-		c, err := net.Dial("tcp", srv.Addr())
-		if err != nil {
-			t.Fatalf("dial socks5: %v", err)
-		}
-		if _, err := c.Write([]byte{0x05, 0x01, 0x02}); err != nil {
-			t.Fatal(err)
-		}
-		var methodResp [2]byte
-		if _, err := io.ReadFull(c, methodResp[:]); err != nil || methodResp[1] != 0x02 {
-			t.Fatalf("unexpected methodResp: %v, err=%v", methodResp, err)
-		}
-		authBuf := append([]byte{0x01, byte(len(ep.Username))}, []byte(ep.Username)...)
-		authBuf = append(authBuf, byte(len(ep.Password)))
-		authBuf = append(authBuf, []byte(ep.Password)...)
-		if _, err := c.Write(authBuf); err != nil {
-			t.Fatal(err)
-		}
-		var authResp [2]byte
-		if _, err := io.ReadFull(c, authResp[:]); err != nil || authResp[1] != 0x00 {
-			t.Fatalf("unexpected authResp: %v, err=%v", authResp, err)
-		}
-		return c
-	}
-
 	// 1. Test TCP CONNECT.
-	c1 := dialAuthed()
+	c1, status := dialSocks5WithCreds(t, srv.Addr(), ep.Username, ep.Password)
+	if status != 0x00 {
+		t.Fatalf("auth status = %d, want 0", status)
+	}
 	defer c1.Close()
-	req := []byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, byte(tcpTarget.Port >> 8), byte(tcpTarget.Port)}
-	if _, err := c1.Write(req); err != nil {
-		t.Fatal(err)
-	}
-	var rep [10]byte
-	if _, err := io.ReadFull(c1, rep[:]); err != nil || rep[1] != 0x00 {
-		t.Fatalf("connect reply failed: %v err=%v", rep, err)
-	}
+	socks5Connect(t, c1, tcpTarget)
+
 	msg := []byte("hello-egress-tcp")
 	if _, err := c1.Write(msg); err != nil {
 		t.Fatal(err)
@@ -113,18 +159,12 @@ func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
 	}
 
 	// 2. Test UDP ASSOCIATE.
-	c2 := dialAuthed()
+	c2, status := dialSocks5WithCreds(t, srv.Addr(), ep.Username, ep.Password)
+	if status != 0x00 {
+		t.Fatalf("auth status = %d, want 0", status)
+	}
 	defer c2.Close()
-	udpReq := []byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
-	if _, err := c2.Write(udpReq); err != nil {
-		t.Fatal(err)
-	}
-	var udpRep [10]byte
-	if _, err := io.ReadFull(c2, udpRep[:]); err != nil || udpRep[1] != 0x00 {
-		t.Fatalf("udp associate reply failed: %v err=%v", udpRep, err)
-	}
-	relayPort := int(binary.BigEndian.Uint16(udpRep[8:10]))
-	relayAddr := &net.UDPAddr{IP: net.IP(udpRep[4:8]), Port: relayPort}
+	relayAddr := socks5UDPAssociate(t, c2)
 
 	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
 	if err != nil {
@@ -133,7 +173,7 @@ func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
 	defer localUDP.Close()
 
 	udpPayload := []byte("hello-egress-udp")
-	dgram := append(buildSocks5UDPHeader(udpTarget), udpPayload...)
+	dgram := buildTestUDPDatagram(udpTarget, udpPayload)
 	if _, err := localUDP.WriteToUDP(dgram, relayAddr); err != nil {
 		t.Fatal(err)
 	}
@@ -142,11 +182,259 @@ func TestLocalSOCKS5TCPAndUDPEgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, hlen, err := parseSocks5UDPDatagram(rbuf[:n])
+	_, _, _, hlen, err := parseSocks5UDPDatagram(rbuf[:n])
 	if err != nil {
 		t.Fatalf("parse reply datagram: %v", err)
 	}
 	if string(rbuf[hlen:n]) != string(udpPayload) {
 		t.Fatalf("udp echo = %q, want %q", rbuf[hlen:n], udpPayload)
+	}
+}
+
+func TestDynamicPerUserAuthAccountingAndInstantKick(t *testing.T) {
+	tcpTarget, udpTarget, cleanup := startEchoServers(t)
+	defer cleanup()
+
+	userMgr := core.NewUserManager(0)
+	if err := userMgr.ApplyEngine(nil, []panelapi.User{
+		{ID: 301, UUID: "uuid-301", SpeedLimit: 0},
+		{ID: 302, UUID: "uuid-302", SpeedLimit: 50},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hook := core.NewTrafficHook(userMgr)
+
+	srv, err := StartServer(Options{
+		ListenAddr:          "127.0.0.1:0",
+		RequireAuth:         true,
+		AllowDynamicUsers:   true,
+		AccountDynamicUsers: true,
+		InboundTag:          "mieru-in",
+	}, hook)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	ep := srv.Endpoint()
+	if !ep.UserPassthrough {
+		t.Fatal("expected Endpoint().UserPassthrough == true")
+	}
+
+	// 1. Unknown user must be rejected even with valid shared password.
+	badConn, badStatus := dialSocks5WithCreds(t, srv.Addr(), "uuid-unknown", ep.Password)
+	_ = badConn.Close()
+	if badStatus == 0x00 {
+		t.Fatal("expected unknown dynamic user to fail SOCKS5 auth")
+	}
+
+	// 2. Active user 301 echoes TCP + UDP and gets accurate per-UUID accounting under "mieru-in".
+	tcpConn, status := dialSocks5WithCreds(t, srv.Addr(), "uuid-301", ep.Password)
+	if status != 0x00 {
+		t.Fatalf("uuid-301 tcp auth status = %d, want 0", status)
+	}
+	socks5Connect(t, tcpConn, tcpTarget)
+	tcpMsg := []byte("dynamic-user-tcp-bytes")
+	if _, err := tcpConn.Write(tcpMsg); err != nil {
+		t.Fatal(err)
+	}
+	gotTCP := make([]byte, len(tcpMsg))
+	if _, err := io.ReadFull(tcpConn, gotTCP); err != nil {
+		t.Fatal(err)
+	}
+	if string(gotTCP) != string(tcpMsg) {
+		t.Fatalf("tcp echo = %q, want %q", gotTCP, tcpMsg)
+	}
+	_ = tcpConn.Close()
+
+	udpCtrl, status := dialSocks5WithCreds(t, srv.Addr(), "uuid-301", ep.Password)
+	if status != 0x00 {
+		t.Fatalf("uuid-301 udp auth status = %d, want 0", status)
+	}
+	relayAddr := socks5UDPAssociate(t, udpCtrl)
+	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localUDP.Close()
+	udpPayload := []byte("dynamic-user-udp-bytes")
+	if _, err := localUDP.WriteToUDP(buildTestUDPDatagram(udpTarget, udpPayload), relayAddr); err != nil {
+		t.Fatal(err)
+	}
+	rbuf := make([]byte, 1024)
+	_ = localUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := localUDP.ReadFromUDP(rbuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, hlen, err := parseSocks5UDPDatagram(rbuf[:n])
+	if err != nil || string(rbuf[hlen:n]) != string(udpPayload) {
+		t.Fatalf("udp echo mismatch: err=%v got=%q", err, rbuf[hlen:n])
+	}
+	_ = udpCtrl.Close()
+
+	// Wait briefly for server goroutines to flush counter on close.
+	wantBytes := int64(len(tcpMsg) + len(udpPayload))
+	deadline := time.Now().Add(2 * time.Second)
+	var gotStats [2]int64
+	for time.Now().Before(deadline) {
+		snap := hook.Snapshot(false)
+		gotStats = snap["mieru-in"]["301"]
+		if gotStats[0] == wantBytes && gotStats[1] == wantBytes {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotStats != [2]int64{wantBytes, wantBytes} {
+		t.Fatalf("snapshot[mieru-in][301] = %v, want [%d %d]", gotStats, wantBytes, wantBytes)
+	}
+
+	// 3. Instant active-session kick when user 301 is removed from UserManager.
+	idleTCP, status := dialSocks5WithCreds(t, srv.Addr(), "uuid-301", ep.Password)
+	if status != 0x00 {
+		t.Fatalf("idleTCP auth status = %d", status)
+	}
+	defer idleTCP.Close()
+	socks5Connect(t, idleTCP, tcpTarget)
+
+	idleUDP, status := dialSocks5WithCreds(t, srv.Addr(), "uuid-301", ep.Password)
+	if status != 0x00 {
+		t.Fatalf("idleUDP auth status = %d", status)
+	}
+	defer idleUDP.Close()
+	_ = socks5UDPAssociate(t, idleUDP)
+
+	// Give the server handlers a moment to register Track() after sending replies.
+	time.Sleep(30 * time.Millisecond)
+
+	// Remove user 301 while keeping user 302.
+	if err := userMgr.ApplyEngine(nil, []panelapi.User{
+		{ID: 302, UUID: "uuid-302", SpeedLimit: 50},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both idle TCP and idle UDP sessions for user 301 must be kicked immediately.
+	_ = idleTCP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var b [1]byte
+	if _, err := idleTCP.Read(b[:]); err == nil {
+		t.Fatal("expected kicked TCP connection to close immediately")
+	}
+	_ = idleUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := idleUDP.Read(b[:]); err == nil {
+		t.Fatal("expected kicked UDP control connection to close immediately")
+	}
+
+	// Removed user 301 must fail new auth; active user 302 still succeeds.
+	reDial, reStatus := dialSocks5WithCreds(t, srv.Addr(), "uuid-301", ep.Password)
+	_ = reDial.Close()
+	if reStatus == 0x00 {
+		t.Fatal("expected deleted user uuid-301 to be rejected on new auth")
+	}
+	u302Conn, u302Status := dialSocks5WithCreds(t, srv.Addr(), "uuid-302", ep.Password)
+	_ = u302Conn.Close()
+	if u302Status != 0x00 {
+		t.Fatalf("expected active user uuid-302 to authenticate, status=%d", u302Status)
+	}
+}
+
+func TestChainedSOCKS5UpstreamTCPAndUDP(t *testing.T) {
+	tcpTarget, udpTarget, cleanup := startEchoServers(t)
+	defer cleanup()
+
+	// Landing node SOCKS5 server B (direct to targets).
+	srvB, err := StartServer(Options{
+		ListenAddr:  "127.0.0.1:0",
+		UpstreamURL: "direct",
+		RequireAuth: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("StartServer B: %v", err)
+	}
+	defer srvB.Close()
+	epB := srvB.Endpoint()
+
+	// Entry node shell SOCKS5 server A chained to landing node B.
+	userMgr := core.NewUserManager(0)
+	if err := userMgr.ApplyEngine(nil, []panelapi.User{
+		{ID: 401, UUID: "uuid-401"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hookA := core.NewTrafficHook(userMgr)
+	srvA, err := StartServer(Options{
+		ListenAddr:          "127.0.0.1:0",
+		UpstreamURL:         "socks5://" + epB.Username + ":" + epB.Password + "@" + srvB.Addr(),
+		RequireAuth:         true,
+		AllowDynamicUsers:   true,
+		AccountDynamicUsers: true,
+		InboundTag:          "mieru-in",
+	}, hookA)
+	if err != nil {
+		t.Fatalf("StartServer A: %v", err)
+	}
+	defer srvA.Close()
+	epA := srvA.Endpoint()
+
+	// 1. Chained TCP CONNECT: client -> srvA -> srvB -> tcpTarget.
+	c1, status := dialSocks5WithCreds(t, srvA.Addr(), "uuid-401", epA.Password)
+	if status != 0x00 {
+		t.Fatalf("srvA tcp auth status = %d", status)
+	}
+	socks5Connect(t, c1, tcpTarget)
+	tcpMsg := []byte("chained-tcp-hop-ok")
+	if _, err := c1.Write(tcpMsg); err != nil {
+		t.Fatal(err)
+	}
+	gotTCP := make([]byte, len(tcpMsg))
+	if _, err := io.ReadFull(c1, gotTCP); err != nil {
+		t.Fatal(err)
+	}
+	if string(gotTCP) != string(tcpMsg) {
+		t.Fatalf("chained tcp echo = %q, want %q", gotTCP, tcpMsg)
+	}
+	_ = c1.Close()
+
+	// 2. Chained UDP ASSOCIATE: client -> srvA -> srvB -> udpTarget.
+	c2, status := dialSocks5WithCreds(t, srvA.Addr(), "uuid-401", epA.Password)
+	if status != 0x00 {
+		t.Fatalf("srvA udp auth status = %d", status)
+	}
+	defer c2.Close()
+	relayA := socks5UDPAssociate(t, c2)
+
+	localUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localUDP.Close()
+	udpPayload := []byte("chained-udp-hop-ok")
+	if _, err := localUDP.WriteToUDP(buildTestUDPDatagram(udpTarget, udpPayload), relayA); err != nil {
+		t.Fatal(err)
+	}
+	rbuf := make([]byte, 1024)
+	_ = localUDP.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err := localUDP.ReadFromUDP(rbuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, hlen, err := parseSocks5UDPDatagram(rbuf[:n])
+	if err != nil || string(rbuf[hlen:n]) != string(udpPayload) {
+		t.Fatalf("chained udp echo mismatch: err=%v got=%q", err, rbuf[hlen:n])
+	}
+
+	// Verify entry node accounted traffic for user 401.
+	wantBytes := int64(len(tcpMsg) + len(udpPayload))
+	deadline := time.Now().Add(2 * time.Second)
+	var gotStats [2]int64
+	for time.Now().Before(deadline) {
+		snap := hookA.Snapshot(false)
+		gotStats = snap["mieru-in"]["401"]
+		if gotStats[0] == wantBytes && gotStats[1] == wantBytes {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotStats != [2]int64{wantBytes, wantBytes} {
+		t.Fatalf("chained snapshot[mieru-in][401] = %v, want [%d %d]", gotStats, wantBytes, wantBytes)
 	}
 }

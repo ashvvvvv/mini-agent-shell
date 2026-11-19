@@ -1,6 +1,7 @@
 package counter
 
 import (
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -108,6 +109,21 @@ func (c *ConnCounter) Write(b []byte) (int, error) {
 		c.storage.DownCounter.Add(int64(n))
 	}
 	return n, err
+}
+
+// ReadFrom forwards to the underlying net.Conn's io.ReaderFrom (triggering
+// Linux splice(2) zero-copy for *net.TCPConn -> *net.TCPConn when no rate
+// limiter wraps the connection) while keeping DownCounter accurate.
+func (c *ConnCounter) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := c.Conn.(io.ReaderFrom); ok {
+		n, err := rf.ReadFrom(r)
+		if n > 0 && c.storage != nil {
+			c.storage.DownCounter.Add(n)
+		}
+		return n, err
+	}
+	type writerOnly struct{ io.Writer }
+	return io.Copy(writerOnly{c}, r)
 }
 
 func (c *ConnCounter) Upstream() any { return c.Conn }

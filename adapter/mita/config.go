@@ -168,9 +168,13 @@ func injectEgressProxy(cfg map[string]any, ep *core.EgressEndpoint) bool {
 		"host":     ep.Host,
 		"port":     ep.Port,
 	}
-	if ep.Username != "" && ep.Password != "" {
+	authUser := ep.Username
+	if ep.UserPassthrough {
+		authUser = "$USER"
+	}
+	if authUser != "" && ep.Password != "" {
 		proxyEntry["socks5Authentication"] = map[string]any{
-			"user":     ep.Username,
+			"user":     authUser,
 			"password": ep.Password,
 		}
 	}

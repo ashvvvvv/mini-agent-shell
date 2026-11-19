@@ -2,11 +2,33 @@
 
 **纯 Go 标准库（零第三方依赖、零 `net/http`）、超低内存的外置节点伴生壳（External Core Sidecar Shell）。**
 
-本项目**不内嵌、不魔改任何代理内核源码**。当宿主机上已经安装了官方原版代理内核二进制（如官方 **`mita` (Mieru)**，以及后续可扩展的官方 `xray`、`hysteria`、`sing-box` 等）时，安装运行这个 ~5 MB 的单文件伴生壳，即可为已存在的官方内核赋予以下能力：
+本项目采用 **`流量 -> 官方入站内核 -> 伴生壳（本地 SOCKS5 出口中枢）-> 直连或链式上游`** 架构，**不内嵌、不捆绑任何代理内核源码**。当宿主机上已经安装了官方代理内核二进制（如官方 **`mita` (Mieru)**，以及后续可扩展的 `xray`、`hysteria`、`sing-box` 等）时，安装运行这个 ~5 MB 的单文件伴生壳，即可为其赋予完整的面板对接与流量治理能力：
+
 1. **Xboard / UniProxy 面板对接**：拉取节点配置、周期同步用户表、两阶段防丢账流量上报（`SnapshotDelta -> CommitSnapshot`）。
 2. **不断流用户鉴权同步**：通过 `core.UserChanges` 只在认证凭据变动时触发内核热重载（如官方 `mita replace config` + `mita reload`），无变更或仅改限速时 **0 子进程调用、0 断流**。
-3. **按 UUID 精准流量统计**：通过内核控制面统计采集（如 `mita get metrics`）结合单调增量追踪（附带启动基线 `Seed` 防重复计费历史流量、以及内核重启后归零保护），自动将 UUID/用户名归集到面板数字 ID，同时提供本地 `/stats` 与 `/health` Unix Socket 查询。
-4. **节点/出站限速**：内置纯标准库极简本地 SOCKS5（TCP + UDP）出口限速代理（`127.0.0.1:<port>`），通过独立上下行双向令牌桶对外部官方二进制生效。
+3. **高性能出口控制中枢（`egress/socks5` + `egress/upstream`）**：
+   - **TCP Linux `splice(2)` 零拷贝快路径**：无活跃限速时通过内核 `splice(2)` 零拷贝直通；一旦限速动态开启，自动无缝切换为 16KB 池化令牌桶限速转发，**不中断已建立连接**。
+   - **UDP 零堆分配热路径**：IPv4/IPv6 包就地解析、原地倒写 RFC 1928 头（零 per-packet 堆分配）、5 秒节流 deadline 刷新、1MB 回环收发缓冲，适用于高并发游戏/QUIC/音视频。
+   - **链式多跳出站（`-upstream`）**：原生支持 `direct` 与 `socks5://[user:pass@]host:port`（同时覆盖 TCP `CONNECT` 与 UDP `UDP ASSOCIATE`，UDP 帧原样透传零重编码），支持中转机将本地出口接入任意出站隧道/落地节点。
+4. **双模式按 UUID 统计、限速与踢人**：
+   - **原版官方内核模式（默认，免打补丁）**：公网入站由官方 `mita` 原生监听，`mita get metrics` 采集按 UUID 精准流量（附启动基线 `Seed` 防历史流量重复计费 + 重启归零保护），`-node-rate-mbps` 与 `-upstream` 在壳子本地 SOCKS5 出口层统一生效。
+   - **Per-UUID 全能透传模式（`-egress-user-passthrough`）**：配合仅 6 行的 [`patches/mita-egress-user-passthrough.patch`](patches/mita-egress-user-passthrough.patch)（或原生支持按用户出口路由的内核），入站内核将当前会话真实 UUID 作为 SOCKS5 用户名透传给壳子，由壳子直接完成 **实时二次鉴权、按 UUID TCP+UDP 精准计费、单用户 + 节点双层独立双向限速（热改速不掉线）、删用户秒踢全部存量 TCP/UDP 会话**。
+
+---
+
+## 数据面架构
+
+```text
+                       ┌──────────────────────┐        ┌─────────────────────────────────────────┐
+客户端 ──(Mieru/原生)──▶│  宿主机官方内核 (mita)  │─127.0.0.1─▶│       mini-agent-shell (出口控制中枢)      │
+                       │  公网解密 / 原生指纹     │ (SOCKS5)  │  · 动态 UUID 鉴权 & 删用户秒踢存量连接        │
+                       └──────────────────────┘        │  · 节点/单用户双层双向令牌桶限速              │
+                                  ▲                    │  · 无活跃限速自动走 Linux splice(2) 零拷贝   │
+                         控制面热重载 & 指标采集          │  · 零堆分配 UDP 转发 + 1MB 回环缓冲          │
+                                  │                    └────────────────────┬────────────────────┘
+                                  │                                         │
+                        Xboard / UniProxy 面板               direct 直连  或  -upstream socks5://... (链式多跳)
+```
 
 ---
 
@@ -15,29 +37,33 @@
 ```text
 .
 ├── cmd/mini-agent-shell/
-│   ├── main.go               # CLI 入口、-core 适配器选择、本地 /stats Socket、本地 SOCKS5 限速代理与 GC/内存保护
+│   ├── main.go               # CLI 入口、-core 适配器选择、本地 /stats Socket、本地 SOCKS5 出口中枢与 GC/内存保护
 │   ├── topology_panel.go     # 多节点 topology 面板协调器
 │   └── runtime_debug.go      # 可选 CSV 运行时/cgroup 内存诊断采样
 ├── adapter/                  # 【外部官方二进制伴生适配器目录】
 │   └── mita/                 # 官方 mita (Mieru 服务端) 二进制适配器（Attach 模式为主，支持可选 -exec-start）
 │       ├── adapter.go        # 实现 core.Driver 与 core.Engine，init() 自动注册 "mita"（别名 "mieru"）
-│       ├── config.go         # ConfigIR -> mita JSON、实时 mita describe config 接管、egress 代理注入与用户映射
+│       ├── config.go         # ConfigIR -> mita JSON、实时 mita describe config 接管、egress 代理/$USER 注入与用户映射
 │       ├── metrics.go        # 解析 mita get metrics JSON -> 单调增量追踪（抗重启归零 + 启动基线去重）
 │       ├── runner.go         # 可注入的 CLI 执行层（默认 15s 超时 os/exec）
-│       └── mita_test.go      # 完整 Attach 接管、热重载、指标增量、重启归零与 egress 注入单元测试
+│       └── mita_test.go      # 完整 Attach 接管、热重载、指标增量、重启归零、egress 与 $USER 透传单元测试
 ├── egress/
-│   ├── socks5.go             # 纯标准库本地 SOCKS5 (TCP CONNECT + UDP ASSOCIATE) 出口限速代理（RFC 1929 鉴权 + 16KB 缓冲池）
-│   └── socks5_test.go        # 回环 TCP + UDP SOCKS5 代理端到端测试
+│   ├── socks5.go             # 纯标准库本地 SOCKS5 出口中枢（Linux splice 零拷贝、零分配 UDP、动态 UUID 鉴权/计费/限速/秒踢）
+│   ├── upstream.go           # 纯标准库直连与链式 SOCKS5 上游拨号/UDP 中继（TCP CONNECT + UDP ASSOCIATE 帧直通）
+│   └── socks5_test.go        # 本地直连、动态 UUID 鉴权计费秒踢、双跳链式 SOCKS5 TCP+UDP 端到端测试
+├── patches/
+│   ├── mita-egress-user-passthrough.patch  # 可选 6 行补丁：让 mita 支持 egress user="$USER" 透传真实会话 UUID
+│   └── README.md             # 补丁原理与编译说明
 ├── core/
-│   ├── engine.go             # 【核心契约】Driver、Engine (含 PollStats)、AttachOptions、EgressEndpoint、TrafficHook
+│   ├── engine.go             # 【核心契约】Driver (含 DefaultInboundTag)、Engine (含 PollStats)、AttachOptions、EgressEndpoint、TrafficHook
 │   ├── registry.go           # 运行时适配器注册表（RegisterDriver / GetDriver / DriverNames）
 │   ├── ir.go                 # 与内核无关的配置中间表示（ConfigIR / InboundIR / MieruIR / OutboundIR / RouteRuleIR）
 │   ├── xboard.go             # Xboard 面板配置拉取、Topology IR 组装与 ECDSA P-256 自签证书生成
 │   ├── user_delta.go         # 认证增量对比 UserChanges（跳过仅限速变更，防止无意义重载）
-│   └── user_manager.go       # UUID/密码/用户名 -> 面板数字 ID 映射与节点/单用户双向令牌桶管理
+│   └── user_manager.go       # UUID/密码/用户名 -> 面板数字 ID 映射、IsActive 实时查询与双层双向令牌桶管理
 ├── counter/
-│   ├── counter.go            # 纯标准库 atomic.Int64 原子流量账本（支持 Delta 游标与事务确认）
-│   └── ratelimit.go          # 纯标准库纳秒令牌桶限速原语（支持阻塞 Wait 与非阻塞 Allow）
+│   ├── counter.go            # 纯标准库 atomic.Int64 原子流量账本（含 ReadFrom splice 透传、Delta 游标与事务确认）
+│   └── ratelimit.go          # 纯标准库纳秒令牌桶（Wait/Allow/Active + 零协程 Track 连接追踪与 Close 秒踢）
 ├── panelapi/
 │   ├── minhttp.go            # 纯标准库 HTTP/1.1 客户端（sync.Pool 复用 4KB 缓冲，8MB 响应上限，零 net/http）
 │   ├── client.go             # Xboard UniProxy API 客户端（含 Mieru/VLESS/HY2 节点配置解析）
@@ -66,9 +92,9 @@
 ./mini-agent-shell capabilities -core mita
 ```
 
-### 场景 1：纯 Attach 模式（推荐！直接接管已运行的官方 `mita`）
+### 场景 1：纯 Attach 模式（直接接管已运行的原版官方 `mita`）
 
-宿主机已经通过 `systemd` 运行着官方 `mita` 并配好了端口、`mtu`、`trafficPattern` 等参数。直接启动 `mini-agent-shell`，**不传 `-config`**，外壳会自动执行 `mita describe config` 读取并完整保留你现有的 `mita` 配置，只动态接管 `users` 同步与流量统计：
+宿主机已通过 `systemd` 运行着官方 `mita` 并配好了端口、`mtu`、`trafficPattern` 等参数。直接启动 `mini-agent-shell`，**不传 `-config`**，外壳会自动执行 `mita describe config` 读取并完整保留现有配置，只动态接管 `users` 同步与流量统计：
 
 ```bash
 ./mini-agent-shell \
@@ -85,22 +111,44 @@
 - **Xboard 凭据自动兼容**：自动以 `username = UUID, password = UUID` 写入 `mita`（精确匹配 Xboard `ClashMeta.php` `buildMieru` 下发格式）；若本地静态 `users.json` 指定了非数字 `name` 则优先使用该 `name`。
 - **退出不杀宿主机服务**：在 Attach 模式下停止 `mini-agent-shell` 时，会先 `FinalFlush` 上报最后一批流量，但**不会关闭**宿主机 `systemd` 管理的 `mita` 守护进程。
 
-### 场景 2：开启外置节点限速（`-node-rate-mbps`）
+### 场景 2：开启外置节点限速与/或链式多跳出站（原版官方 `mita` 免补丁可用）
 
-加上 `-node-rate-mbps` 后，外壳会自动在本地 `127.0.0.1` 起一个带随机密码认证的纯标准库 SOCKS5（TCP + UDP）双向令牌桶限速代理，并自动将一条全局 `egress` 代理规则注入 `mita`：
+加上 `-node-rate-mbps` 或 `-upstream` 后，外壳会自动在本地 `127.0.0.1` 启动纯标准库 SOCKS5（TCP + UDP）出口中枢，并自动将一条全局 `egress` 规则注入 `mita`：
 
 ```bash
+# 节点级双向限速 500 Mbps + 链式转发到上游 SOCKS5（如本地 SS/VLESS/WireGuard 出口隧道或落地机）
 ./mini-agent-shell \
   -core mita \
   -panel-url https://panel.example.com \
   -panel-token YOUR_TOKEN \
   -panel-node-id 31 \
-  -node-rate-mbps 500
+  -node-rate-mbps 500 \
+  -upstream socks5://user:pass@127.0.0.1:10808
 ```
 
 > 注：由于官方 `mita reload` 仅热更新用户和监听端口、不热更新 `egress` 字段，首次检测到 `egress` 变化时会执行一次 `mita stop` + `mita start` 使其生效，此后的所有用户同步全部走零停机 `mita reload`。
 
-### 场景 3：从 Xboard 生成官方 `mita` 初始配置
+### 场景 3：开启 Per-UUID 全能模式（单用户限速 + 删人秒踢 + 壳子计费 + 链式出站）
+
+对 `mita` 应用 6 行补丁 [`patches/mita-egress-user-passthrough.patch`](patches/mita-egress-user-passthrough.patch) 后，启动时加上 `-egress-user-passthrough`：
+
+```bash
+./mini-agent-shell \
+  -core mita \
+  -egress-user-passthrough \
+  -node-rate-mbps 500 \
+  -upstream direct \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 31
+```
+
+此时外壳会自动向 `mita` 注入 `socks5Authentication.user = "$USER"`，跳过冗余的 `mita get metrics` 轮询，在本地出口中枢直接完成：
+- 按 Xboard 单用户 `speed_limit`（Mbps）实时双向限速，动态修改限速不断流（无活跃限速自动回切 Linux `splice(2)` 零拷贝）；
+- 面板删除/封禁用户后，立即踢断该用户全部活跃 TCP 与 UDP 会话；
+- 实时拒绝未授权 UUID，并按面板数字 ID 精准统计上/下行流量。
+
+### 场景 4：从 Xboard 生成官方 `mita` 初始配置
 
 ```bash
 ./mini-agent-shell xboard-generate-config \
@@ -121,7 +169,7 @@
 ### 查询本地实时流量与健康状态
 
 ```bash
-# 查询累积流量（触发防抖后的 PollStats，返回 { "<inboundTag>": { "<panel_uid>": [<up_bytes>, <down_bytes>] } }）
+# 查询累积流量（返回 { "<inboundTag>": { "<panel_uid>": [<up_bytes>, <down_bytes>] } }）
 curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/stats
 # 查询未上报的增量流量
 curl --unix-socket /tmp/mini-agent-shell.sock "http://localhost/stats?delta=1"
@@ -140,6 +188,7 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
    type Driver interface {
        Name() string
        DefaultNodeType() string
+       DefaultInboundTag() string
        Capabilities() BuildCapabilities
        MarshalConfig(ir ConfigIR) ([]byte, error)
        NewEngine(opts AttachOptions, hook *TrafficHook) (Engine, error)
@@ -154,9 +203,9 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
    }
    ```
    - **参考对接方式**：
-     - **官方 `hysteria` (Hysteria2)**：启动本地 HTTP 鉴权回调（对应 `auth.type: http`），`PollStats` 用 `panelapi` 极简 HTTP 客户端轮询 `GET /traffic?clear=1` 写入 `hook.Storage`，删用户时调用 `POST /kick`。
-     - **官方 `xray`**：通过本地 CLI (`xray api adu`/`rmu`/`statsquery`) 或轻量控制接口实现热增删用户与 `PollStats`。
-     - **官方 `sing-box`**：生成配置 + `SIGHUP` 热重载，通过本地 Clash/Stats API 采集流量。
+     - **官方 `hysteria` (Hysteria2)**：启动本地 HTTP 鉴权回调（对应 `auth.type: http`），`PollStats` 用 `panelapi` 极简 HTTP 客户端轮询 `GET /traffic?clear=1` 写入 `hook.Storage`，删用户时调用 `POST /kick`；出口也可统一指向壳子本地 SOCKS5 出口中枢。
+     - **官方 `xray`**：通过本地 CLI (`xray api adu`/`rmu`/`statsquery`) 实现热增删用户与 `PollStats`，或在路由规则中按用户指向壳子本地 SOCKS5（免补丁支持 Per-UUID 透传）。
+     - **官方 `sing-box`**：生成配置 + `SIGHUP` 热重载，通过路由规则按 `auth_user` 指向壳子本地 SOCKS5 或通过 Clash/Stats API 采集流量。
 2. 在 `adapter/<name>/` 的 `init()` 中调用 `core.RegisterDriver(NewDriver(), aliases...)`。
 3. 在 [`cmd/mini-agent-shell/main.go`](cmd/mini-agent-shell/main.go) 中添加一行 `_ "mini-agent-shell/adapter/<name>"` 即可通过 `-core <name>` 在运行时切换。
 
@@ -165,10 +214,10 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
 ## 内存与依赖红线（修改代码前必读）
 
 1. **保持零第三方依赖与零 `net/http`**：[`go.mod`](go.mod) 不引入任何代理内核源码（如 `xray-core`、`mieru`、`sing-box`）及重型框架；面板通信统一走 [`panelapi/minhttp.go`](panelapi/minhttp.go)（4KB `sync.Pool` 复用缓冲），本地 `/stats` 走手写极简 HTTP/1.1 解析器。
-2. **数据面转发必须池化缓冲**：[`egress/socks5.go`](egress/socks5.go) 使用 16KB `sync.Pool` TCP 转发缓冲、池化 UDP 缓冲与 2 分钟 UDP 空闲回收，禁止每连接直接 `make([]byte, 64<<10)` 不回收。
+2. **数据面转发必须零拷贝或池化缓冲**：[`egress/socks5.go`](egress/socks5.go) 在 Linux 无限速路径走 `splice(2)` 零拷贝，限速路径走 16KB `sync.Pool` TCP 缓冲；UDP 走池化原地编码与 2 分钟空闲回收，禁止在数据包热路径 `make([]byte, ...)`。
 3. **保留增量对比与零无谓子进程调用**：在 `ApplyUsersByInbound` 中必须先用 [`core.UserChanges`](core/user_delta.go) 判断凭据是否真的变更，避免每分钟无变化时重复 spawn 外部二进制。
-4. **保留启动基线去重与重启归零保护**：采集累计型外部统计（如 `mita get metrics`）时必须在 `Start()` 时 `Seed` 基线，并在 `cur < prev` 时按 `delta = cur` 处理外部内核重启。
-5. **保留运行时内存护栏**：[`cmd/mini-agent-shell/main.go`](cmd/mini-agent-shell/main.go) 默认启用 `GOMAXPROCS(1)`、`-mem-limit-mb 32`、`-gc-percent 50` 及启动后主动 `debug.FreeOSMemory()`。
+4. **保留启动基线去重与重启归零保护**：采集累计型外部统计（如 `mita get metrics`）时必须在 `Start()` 时 `Seed` 基线，并在 `cur < prev` 时按 `delta = cur` 处理外部内核重启；启用 `UserPassthrough` 时直接跳过外部指标轮询以防双倍计费。
+5. **保留运行时内存护栏**：[`cmd/mini-agent-shell/main.go`](cmd/mini-agent-shell/main.go) 默认启用 `-procs 1`（`GOMAXPROCS(1)`，高核高并发可设 `-procs 2` 或 `-procs 0`）、`-mem-limit-mb 32`、`-gc-percent 50` 及启动后主动 `debug.FreeOSMemory()`。
 
 ---
 
@@ -181,14 +230,17 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
 | `-exec-start` | `""` | 可选启动命令（Attach 模式下留空，由 systemd 管理官方内核；填写则在内核未运行时自动拉起） |
 | `-config` | `""` | 可选基础配置文件路径（Attach 模式留空则自动通过内核接口读取并保留现网配置） |
 | `-inbound-tag` | `""` | 可选流量归属入站 Tag 覆盖（`mita` 默认 `mieru-in`） |
-| `-egress-listen` | `""` | 本地 SOCKS5 出口限速代理监听地址（配置 `-node-rate-mbps > 0` 时自动启用 `127.0.0.1:0`） |
+| `-egress-listen` | `""` | 本地 SOCKS5 出口控制中枢监听地址（设置 `-node-rate-mbps` / `-upstream` / `-egress-user-passthrough` 时自动启用 `127.0.0.1:0`） |
+| `-upstream` | `""` | 出口上游：`""` / `direct` 直连，或 `socks5://[user:pass@]host:port`（`socks5h://`）链式多跳转发（支持 TCP + UDP） |
+| `-egress-user-passthrough` | `false` | 开启出口中枢 Per-UUID 模式：动态 UUID 鉴权、按 UUID 计费、单用户实时双向限速与删人秒踢（`mita` 自动注入 `$USER`） |
 | `-api` | `unix:/tmp/mini-agent-shell.sock` | 本地 `/stats` 与 `/health` 监听地址（支持 `unix:/path` 或 `127.0.0.1:port`，留空禁用） |
 | `-users` | `""` | 本地静态用户 JSON 文件路径（无面板模式调试用） |
 | `-panel-url` / `-panel-token` | `""` | Xboard / UniProxy 面板地址与节点 Token |
 | `-panel-node-id` / `-panel-node-type` | `""` / 跟随适配器 | 面板节点 ID 与节点类型（`mita` 默认 `mieru`） |
 | `-panel-every` | `1m` | 面板用户同步与增量流量上报间隔 |
 | `-topology` | `""` | 多节点拓扑 JSON 路径 |
-| `-node-rate-mbps` | `0` | 节点级双向共享限速（Mbps，通过本地 SOCKS5 出口代理生效；`0` 禁用） |
+| `-node-rate-mbps` | `0` | 节点级双向共享限速（Mbps，通过本地 SOCKS5 出口中枢生效；`0` 禁用） |
+| `-procs` | `1` | Go 并发线程上限 `GOMAXPROCS`（`0` 使用全部 CPU 核，可被环境变量 `GOMAXPROCS` 覆盖） |
 | `-mem-limit-mb` | `32` | Go 运行时软内存上限（`GOMEMLIMIT`，MiB） |
 | `-gc-percent` | `50` | Go GC 触发比例（`GOGC`） |
 | `-scavenge-every` | `0` | 定时归还空闲物理页给操作系统的周期（如 `30s`，`0` 禁用） |

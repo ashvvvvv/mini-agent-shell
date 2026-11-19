@@ -213,6 +213,63 @@ func TestMitaEgressInjectionTriggersOneTimeRestartThenReload(t *testing.T) {
 	}
 }
 
+func TestMitaUserPassthroughInjectsDollarUserAndSkipsMetricsPolling(t *testing.T) {
+	runner := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": [{"name": "a", "password": "b"}]}`,
+		metricsOutput:  `{"users": {"uuid-1": {"DownloadBytes": 999, "UploadBytes": 999}}}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		EgressProxy: &core.EgressEndpoint{
+			Host:            "127.0.0.1",
+			Port:            10809,
+			Username:        "sh_static",
+			Password:        "sh_secret",
+			UserPassthrough: true,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start must NOT call `get metrics` in passthrough mode.
+	for _, call := range runner.calls {
+		if strings.Join(call, " ") == "get metrics" {
+			t.Fatalf("Start() unexpectedly invoked `get metrics` in UserPassthrough mode: %v", runner.calls)
+		}
+	}
+
+	u1 := panelapi.User{ID: 1, UUID: "uuid-1", SpeedLimit: 50}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatal(err)
+	}
+
+	egressObj, _ := runner.lastReplaced["egress"].(map[string]any)
+	proxies, _ := egressObj["proxies"].([]any)
+	if len(proxies) != 1 {
+		t.Fatalf("expected 1 egress proxy, got %#v", egressObj)
+	}
+	p0, _ := proxies[0].(map[string]any)
+	auth, _ := p0["socks5Authentication"].(map[string]any)
+	if auth["user"] != "$USER" || auth["password"] != "sh_secret" {
+		t.Fatalf("socks5Authentication = %#v, want user=$USER password=sh_secret", auth)
+	}
+
+	callsBeforePoll := len(runner.calls)
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatalf("PollStats: %v", err)
+	}
+	if len(runner.calls) != callsBeforePoll {
+		t.Fatalf("PollStats unexpectedly invoked CLI in UserPassthrough mode: %v", runner.calls[callsBeforePoll:])
+	}
+}
+
 func TestMarshalMitaConfigIR(t *testing.T) {
 	cfg := panelapi.NodeConfig{
 		Protocol:   "mieru",

@@ -14,10 +14,11 @@ import (
 // EgressEndpoint describes the local SOCKS5 rate-limiting proxy managed by the
 // shell so an external official binary can route outbound traffic through it.
 type EgressEndpoint struct {
-	Host     string
-	Port     int
-	Username string
-	Password string
+	Host            string
+	Port            int
+	Username        string
+	Password        string
+	UserPassthrough bool // If true, external core passes real session username (e.g. "$USER") for per-UUID auth/stats/rate-limit/kick
 }
 
 // AttachOptions configures how a sidecar Driver attaches to (or optionally
@@ -47,6 +48,7 @@ type Engine interface {
 type Driver interface {
 	Name() string
 	DefaultNodeType() string
+	DefaultInboundTag() string
 	Capabilities() BuildCapabilities
 	MarshalConfig(ir ConfigIR) ([]byte, error)
 	NewEngine(opts AttachOptions, hook *TrafficHook) (Engine, error)

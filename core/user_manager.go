@@ -191,18 +191,22 @@ func (m *UserManager) ApplyEngineByInbound(engine Engine, usersByInbound map[str
 		}
 	}
 
+	var toClose []*limiterPair
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.byInbound = nextByInbound
 	m.users = union
 	m.bySecret = secretsFrom(union)
 	for id := range m.limiters {
 		if _, ok := union[id]; !ok {
-			m.closeLimiterLocked(id)
+			toClose = append(toClose, m.detachLimiterLocked(id))
 		}
 	}
 	for _, u := range union {
 		m.updateLimiterLocked(u)
+	}
+	m.mu.Unlock()
+	for _, l := range toClose {
+		l.Close()
 	}
 	return nil
 }
@@ -211,11 +215,11 @@ func (m *UserManager) applyGlobal(users []panelapi.User) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 	next := usersByID(users)
+	var toClose []*limiterPair
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	for id := range m.limiters {
 		if _, ok := next[id]; !ok {
-			m.closeLimiterLocked(id)
+			toClose = append(toClose, m.detachLimiterLocked(id))
 		}
 	}
 	for _, u := range next {
@@ -223,6 +227,10 @@ func (m *UserManager) applyGlobal(users []panelapi.User) error {
 	}
 	m.users = next
 	m.bySecret = secretsFrom(next)
+	m.mu.Unlock()
+	for _, l := range toClose {
+		l.Close()
+	}
 	return nil
 }
 
@@ -239,11 +247,10 @@ func (m *UserManager) updateLimiterLocked(u panelapi.User) {
 	m.limiters[u.ID] = &p
 }
 
-func (m *UserManager) closeLimiterLocked(id int) {
-	if l, ok := m.limiters[id]; ok {
-		l.Close()
-		delete(m.limiters, id)
-	}
+func (m *UserManager) detachLimiterLocked(id int) *limiterPair {
+	l := m.limiters[id]
+	delete(m.limiters, id)
+	return l
 }
 
 func (m *UserManager) Resolve(user string) string {
@@ -256,6 +263,22 @@ func (m *UserManager) Resolve(user string) string {
 		return fmt.Sprint(id)
 	}
 	return user
+}
+
+// IsActive reports whether rawUser matches an active user in the current
+// panel snapshot (by numeric ID, UUID, password, or custom username).
+func (m *UserManager) IsActive(rawUser string) bool {
+	if rawUser == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.bySecret[rawUser]
+	if !ok {
+		return false
+	}
+	_, active := m.users[id]
+	return active
 }
 
 func (m *UserManager) ActiveIDs() map[string]struct{} {
