@@ -1,0 +1,22 @@
+diff --git a/proxy/socks/client.go b/proxy/socks/client.go
+index 1111111..2222222 100644
+--- a/proxy/socks/client.go
++++ b/proxy/socks/client.go
+@@ -96,8 +96,17 @@ func (c *Client) Process(ctx context.Context, link *transport.Link, dialer inter
+ 
+ 	user := server.User
+ 	if user != nil {
++		if acc, ok := user.Account.(*Account); ok && acc.Username == "$USER" {
++			if inbound := session.InboundFromContext(ctx); inbound != nil && inbound.User != nil && inbound.User.Email != "" {
++				uCopy := *user
++				aCopy := *acc
++				aCopy.Username = inbound.User.Email
++				uCopy.Account = &aCopy
++				user = &uCopy
++			}
++		}
+ 		request.User = user
+ 		p = c.policyManager.ForLevel(user.Level)
+ 	}
+ 
+ 	if err := conn.SetDeadline(time.Now().Add(p.Timeouts.Handshake)); err != nil {

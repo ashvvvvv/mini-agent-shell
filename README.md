@@ -2,17 +2,19 @@
 
 **纯 Go 标准库（零第三方依赖、零 `net/http`）、超低内存的外置节点伴生壳（External Core Sidecar Shell）。**
 
-本项目采用 **`流量 -> 官方入站内核 -> 伴生壳（本地 SOCKS5 出口中枢）-> 直连或链式上游`** 架构，**不内嵌、不捆绑任何代理内核源码**。当宿主机上已经安装了官方代理内核二进制（如官方 **`mita` (Mieru)**，以及后续可扩展的 `xray`、`hysteria`、`sing-box` 等）时，安装运行这个 ~5 MB 的单文件伴生壳，即可为其赋予完整的面板对接与流量治理能力：
+本项目采用 **`流量 -> 官方入站内核 -> 伴生壳（本地 SOCKS5 出口中枢）-> 直连或链式上游`** 架构，**不内嵌、不捆绑任何代理内核源码**。当宿主机上已经安装了官方代理内核二进制（目前已内置 **`mita` (Mieru)** 与 **`xray` (Xray-core)** 两个适配器，后续可扩展 `hysteria`、`sing-box` 等）时，安装运行这个 ~5 MB 的单文件伴生壳，即可为其赋予完整的面板对接与流量治理能力：
 
 1. **Xboard / UniProxy 面板对接**：拉取节点配置、周期同步用户表、两阶段防丢账流量上报（`SnapshotDelta -> CommitSnapshot`）。
-2. **不断流用户鉴权同步**：通过 `core.UserChanges` 只在认证凭据变动时触发内核热重载（如官方 `mita replace config` + `mita reload`），无变更或仅改限速时 **0 子进程调用、0 断流**。
+2. **不断流用户鉴权同步**：通过 `core.UserChanges` 只在认证凭据变动时触发内核热重载（如官方 `mita replace config` + `mita reload`，或官方 `xray api adu` / `rmu`），无变更或仅改限速时 **0 子进程调用、0 断流**。
 3. **高性能出口控制中枢（`egress/socks5` + `egress/upstream`）**：
    - **TCP Linux `splice(2)` 零拷贝快路径**：无活跃限速时通过内核 `splice(2)` 零拷贝直通；一旦限速动态开启，自动无缝切换为 16KB 池化令牌桶限速转发，**不中断已建立连接**。
    - **UDP 零堆分配热路径**：IPv4/IPv6 包就地解析、原地倒写 RFC 1928 头（零 per-packet 堆分配）、5 秒节流 deadline 刷新、1MB 回环收发缓冲，适用于高并发游戏/QUIC/音视频。
    - **链式多跳出站（`-upstream`）**：原生支持 `direct` 与 `socks5://[user:pass@]host:port`（同时覆盖 TCP `CONNECT` 与 UDP `UDP ASSOCIATE`，UDP 帧原样透传零重编码），支持中转机将本地出口接入任意出站隧道/落地节点。
 4. **双模式按 UUID 统计、限速与踢人**：
-   - **原版官方内核模式（默认，免打补丁）**：公网入站由官方 `mita` 原生监听，`mita get metrics` 采集按 UUID 精准流量（附启动基线 `Seed` 防历史流量重复计费 + 重启归零保护），`-node-rate-mbps` 与 `-upstream` 在壳子本地 SOCKS5 出口层统一生效。
-   - **Per-UUID 全能透传模式（`-egress-user-passthrough`）**：配合仅 6 行的 [`patches/mita-egress-user-passthrough.patch`](patches/mita-egress-user-passthrough.patch)（或原生支持按用户出口路由的内核），入站内核将当前会话真实 UUID 作为 SOCKS5 用户名透传给壳子，由壳子直接完成 **实时二次鉴权、按 UUID TCP+UDP 精准计费、单用户 + 节点双层独立双向限速（热改速不掉线）、删用户秒踢全部存量 TCP/UDP 会话**。
+   - **原版官方内核模式**：
+     - **`xray`**：通过内置 gRPC CLI (`xray api lsi/inbounduser/adu/rmu/statsquery/ado/adrules/rmrules/rmo`) 零停机热接管、热退出；**免打补丁即可直接开启 `-egress-user-passthrough`**（动态批量下发按用户 SOCKS5 出站与路由规则），为原版 `xray` 解锁单用户实时限速、删用户秒踢存量 TCP/UDP 连接与链式出站。
+     - **`mita`**：通过 `mita describe config`/`replace config`/`reload` 零停机热更新用户，`mita get metrics` 采集按 UUID 精准流量，`-node-rate-mbps` 与 `-upstream` 开箱即用。
+   - **单规则 O(1) `$USER` 透传模式**：`mita` 配合 6 行 [`patches/mita-egress-user-passthrough.patch`](patches/mita-egress-user-passthrough.patch) 解锁 `-egress-user-passthrough`；超大用户数 `xray` 节点也可选用 9 行 [`patches/xray-socks-user-passthrough.patch`](patches/xray-socks-user-passthrough.patch) 配合 `XRAY_EGRESS_DOLLAR_USER=1` 将出站路由压缩为单条规则。
 
 ---
 
@@ -41,18 +43,25 @@
 │   ├── topology_panel.go     # 多节点 topology 面板协调器
 │   └── runtime_debug.go      # 可选 CSV 运行时/cgroup 内存诊断采样
 ├── adapter/                  # 【外部官方二进制伴生适配器目录】
-│   └── mita/                 # 官方 mita (Mieru 服务端) 二进制适配器（Attach 模式为主，支持可选 -exec-start）
-│       ├── adapter.go        # 实现 core.Driver 与 core.Engine，init() 自动注册 "mita"（别名 "mieru"）
-│       ├── config.go         # ConfigIR -> mita JSON、实时 mita describe config 接管、egress 代理/$USER 注入与用户映射
-│       ├── metrics.go        # 解析 mita get metrics JSON -> 单调增量追踪（抗重启归零 + 启动基线去重）
+│   ├── mita/                 # 官方 mita (Mieru 服务端) 二进制适配器（Attach 模式为主，支持可选 -exec-start）
+│   │   ├── adapter.go        # 实现 core.Driver 与 core.Engine，init() 自动注册 "mita"（别名 "mieru"）
+│   │   ├── config.go         # ConfigIR -> mita JSON、实时 mita describe config 接管、egress 代理/$USER 注入与用户映射
+│   │   ├── metrics.go        # 解析 mita get metrics JSON -> 单调增量追踪（抗重启归零 + 启动基线去重）
+│   │   ├── runner.go         # 可注入的 CLI 执行层（默认 15s 超时 os/exec）
+│   │   └── mita_test.go      # 完整 Attach 接管、热重载、指标增量、重启归零、egress 与 $USER 透传单元测试
+│   └── xray/                 # 官方 xray (Xray-core) 二进制适配器（支持 VLESS/VMess/Trojan/SS/SS2022，免补丁 Per-UUID）
+│       ├── adapter.go        # 实现 core.Driver 与 core.Engine，init() 自动注册 "xray"（别名 "xray-core"/"vless"）
+│       ├── config.go         # ConfigIR -> Xray JSON、lsi/inbounduser/lsrules/lso 解析、adu/ado/adrules 生成
+│       ├── metrics.go        # 解析 xray api statsquery JSON -> 单调增量追踪（支持多入站 <tag>|<uuid> 隔离）
 │       ├── runner.go         # 可注入的 CLI 执行层（默认 15s 超时 os/exec）
-│       └── mita_test.go      # 完整 Attach 接管、热重载、指标增量、重启归零、egress 与 $USER 透传单元测试
+│       └── xray_test.go      # Attach 自动发现、热同步、统计增量/重启归零、共享出口、免补丁 Per-UUID 与多节点测试
 ├── egress/
-│   ├── socks5.go             # 纯标准库本地 SOCKS5 出口中枢（Linux splice 零拷贝、零分配 UDP、动态 UUID 鉴权/计费/限速/秒踢）
+│   ├── socks5.go             # 纯标准库本地 SOCKS5 出口中枢（Linux splice 零拷贝、零分配 UDP、动态 UUID/多入站鉴权/计费/限速/秒踢）
 │   ├── upstream.go           # 纯标准库直连与链式 SOCKS5 上游拨号/UDP 中继（TCP CONNECT + UDP ASSOCIATE 帧直通）
-│   └── socks5_test.go        # 本地直连、动态 UUID 鉴权计费秒踢、双跳链式 SOCKS5 TCP+UDP 端到端测试
+│   └── socks5_test.go        # 本地直连、动态 UUID 鉴权计费秒踢、多入站归属、双跳链式 SOCKS5 TCP+UDP 端到端测试
 ├── patches/
 │   ├── mita-egress-user-passthrough.patch  # 可选 6 行补丁：让 mita 支持 egress user="$USER" 透传真实会话 UUID
+│   ├── xray-socks-user-passthrough.patch   # 可选 9 行补丁：让大规模 xray 节点用单条规则 O(1) 透传 "$USER"
 │   └── README.md             # 补丁原理与编译说明
 ├── core/
 │   ├── engine.go             # 【核心契约】Driver (含 DefaultInboundTag)、Engine (含 PollStats)、AttachOptions、EgressEndpoint、TrafficHook
@@ -166,6 +175,64 @@
   -panel-node-id 31
 ```
 
+---
+
+## 快速上手：给宿主机已运行的官方 `xray` 套壳（免补丁全能）
+
+### 场景 1：纯 Attach 模式（直接接管已运行的官方 `xray`，支持 VLESS / VMess / Trojan / SS / SS2022）
+
+只需确保宿主机 `xray` 配置已开启本地 `api`（包含 `HandlerService`、`StatsService`、`RoutingService`）以及 `stats` + `policy.levels.0` 用户统计开关。直接启动 `mini-agent-shell -core xray`，外壳会自动通过 `xray api lsi` 发现现网入站协议/Tag（包括自定义入站 Tag）、自动接管用户热增删与按 UUID 流量统计：
+
+```bash
+./mini-agent-shell \
+  -core xray \
+  -core-bin /usr/local/bin/xray \
+  -core-api 127.0.0.1:10085 \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 12
+```
+
+### 场景 2：原版官方 `xray` 免补丁开启 Per-UUID 限速 + 删人秒踢 + 链式出站
+
+无需修改或重编 `xray`！直接加上 `-egress-user-passthrough`（以及可选的 `-node-rate-mbps` / `-upstream`）：
+
+```bash
+./mini-agent-shell \
+  -core xray \
+  -core-api 127.0.0.1:10085 \
+  -egress-user-passthrough \
+  -node-rate-mbps 500 \
+  -upstream socks5://user:pass@127.0.0.1:10808 \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 12
+```
+
+- **全程零重启、热插拔**：启动时自动清理残留的 `mini-agent-shell-*` 规则与出站并批量热注入新规则；退出 `mini-agent-shell` 时自动执行 `rmrules` + `rmo` 卸载动态规则，宿主机 `systemd` 管理的 `xray` 立即回退到原默认出口而不黑洞。
+- **路由顺序提示**：`xray api adrules -append` 会将动态规则追加到现有 `routing.rules` 末尾（天然保留你原有的 `geoip:private -> block` 等安全拦截规则），因此使用出口中枢时请勿在原 `xray` 配置中放置无条件全匹配 `inboundTag -> direct` 的拦截规则（直接把 `direct` 放在 `outbounds[0]` 作为默认出口即可）。
+
+### 场景 3：从 Xboard 一键生成官方 `xray` 配置（含 REALITY + ML-KEM-768 + `mldsa65Seed`）
+
+```bash
+./mini-agent-shell xboard-generate-config \
+  --core xray \
+  --panel-url https://panel.example.com \
+  --panel-token YOUR_TOKEN \
+  --panel-node-id 12 \
+  --out xray.json
+
+# 可由 systemd 运行 xray run -c xray.json，或直接通过 -exec-start 拉起：
+./mini-agent-shell \
+  -core xray \
+  -config xray.json \
+  -exec-start "/usr/local/bin/xray run -c xray.json" \
+  -egress-user-passthrough \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 12
+```
+
 ### 查询本地实时流量与健康状态
 
 ```bash
@@ -225,14 +292,15 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-core` | `mita` | 外部官方二进制适配器名称（支持 `mita` / `mieru` 等已注册适配器） |
-| `-core-bin` | `""` | 宿主机官方二进制路径（留空使用适配器默认名如 `mita`） |
+| `-core` | `mita` | 外部官方二进制适配器名称（支持 `mita`/`mieru`、`xray`/`xray-core`/`vless` 等已注册适配器） |
+| `-core-bin` | `""` | 宿主机官方二进制路径（留空使用适配器默认名如 `mita`、`xray`） |
+| `-core-api` | `""` | 外部内核控制面 API 地址（如 `xray` 默认 `127.0.0.1:10085`，留空自动从 `-config` 读取或使用默认值） |
 | `-exec-start` | `""` | 可选启动命令（Attach 模式下留空，由 systemd 管理官方内核；填写则在内核未运行时自动拉起） |
 | `-config` | `""` | 可选基础配置文件路径（Attach 模式留空则自动通过内核接口读取并保留现网配置） |
-| `-inbound-tag` | `""` | 可选流量归属入站 Tag 覆盖（`mita` 默认 `mieru-in`） |
+| `-inbound-tag` | `""` | 可选流量归属入站 Tag 过滤/覆盖（单入站 Attach 模式下自动绑定发现的真实入站 Tag） |
 | `-egress-listen` | `""` | 本地 SOCKS5 出口控制中枢监听地址（设置 `-node-rate-mbps` / `-upstream` / `-egress-user-passthrough` 时自动启用 `127.0.0.1:0`） |
 | `-upstream` | `""` | 出口上游：`""` / `direct` 直连，或 `socks5://[user:pass@]host:port`（`socks5h://`）链式多跳转发（支持 TCP + UDP） |
-| `-egress-user-passthrough` | `false` | 开启出口中枢 Per-UUID 模式：动态 UUID 鉴权、按 UUID 计费、单用户实时双向限速与删人秒踢（`mita` 自动注入 `$USER`） |
+| `-egress-user-passthrough` | `false` | 开启出口中枢 Per-UUID 模式：动态 UUID 鉴权、按 UUID 计费、单用户实时双向限速与删人秒踢（`xray` 免补丁原生支持；`mita` 自动注入 `$USER`） |
 | `-api` | `unix:/tmp/mini-agent-shell.sock` | 本地 `/stats` 与 `/health` 监听地址（支持 `unix:/path` 或 `127.0.0.1:port`，留空禁用） |
 | `-users` | `""` | 本地静态用户 JSON 文件路径（无面板模式调试用） |
 | `-panel-url` / `-panel-token` | `""` | Xboard / UniProxy 面板地址与节点 Token |

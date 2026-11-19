@@ -21,6 +21,7 @@ import (
 	"time"
 
 	_ "mini-agent-shell/adapter/mita"
+	_ "mini-agent-shell/adapter/xray"
 	"mini-agent-shell/core"
 	"mini-agent-shell/egress"
 	"mini-agent-shell/panelapi"
@@ -286,14 +287,15 @@ func main() {
 		}
 	}
 
-	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita)")
-	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita)")
+	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita, xray)")
+	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita, xray)")
+	coreAPI := flag.String("core-api", "", "optional external core control API address (e.g. 127.0.0.1:10085 for xray; empty auto-detects from -config or adapter default)")
 	execStart := flag.String("exec-start", "", "optional command to start the external binary if not managed by systemd")
 	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode")
-	inboundTag := flag.String("inbound-tag", "", "optional inbound tag override for traffic stats attribution")
+	inboundTag := flag.String("inbound-tag", "", "optional inbound tag filter/override for traffic stats attribution")
 	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress control proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps, -upstream, or -egress-user-passthrough is set)")
 	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
-	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (injects $USER for patched mita)")
+	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray; injects $USER for patched mita)")
 	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
@@ -422,8 +424,9 @@ func main() {
 	engine, err := driver.NewEngine(core.AttachOptions{
 		ConfigPath:  configPath,
 		BinaryPath:  *coreBin,
+		APIAddr:     *coreAPI,
 		ExecStart:   *execStart,
-		InboundTag:  resolvedInboundTag,
+		InboundTag:  strings.TrimSpace(*inboundTag),
 		EgressProxy: egressEndpoint,
 		HY2Tuning: core.HY2Tuning{
 			Enabled:               hy2TuningEnabled,
@@ -446,7 +449,11 @@ func main() {
 		}
 		log.Fatal(err)
 	}
-	log.Printf("attached to external core=%s inbounds=%v", driver.Name(), engine.InboundTags())
+	discoveredTags := engine.InboundTags()
+	if len(discoveredTags) == 1 && egressSrv != nil {
+		egressSrv.SetInboundTag(discoveredTags[0])
+	}
+	log.Printf("attached to external core=%s inbounds=%v", driver.Name(), discoveredTags)
 
 	if *api != "" {
 		poller := &statsPoller{minGap: time.Second, pollFn: engine.PollStats}
@@ -475,6 +482,9 @@ func main() {
 		})
 	} else if *panelURL != "" {
 		primary := panelapi.NewClient(*panelURL, *panelToken, *panelNodeID, resolvedNodeType)
+		if *panelHY2NodeID == "" && len(discoveredTags) == 1 {
+			primary.InboundTag = discoveredTags[0]
+		}
 		if *panelHY2NodeID != "" {
 			panel = panelapi.MultiPanel{Panels: []panelapi.Panel{
 				primary,

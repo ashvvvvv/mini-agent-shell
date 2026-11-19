@@ -330,10 +330,35 @@ func TestDynamicPerUserAuthAccountingAndInstantKick(t *testing.T) {
 	if reStatus == 0x00 {
 		t.Fatal("expected deleted user uuid-301 to be rejected on new auth")
 	}
-	u302Conn, u302Status := dialSocks5WithCreds(t, srv.Addr(), "uuid-302", ep.Password)
-	_ = u302Conn.Close()
+	u302Conn, u302Status := dialSocks5WithCreds(t, srv.Addr(), "vless-node-2|uuid-302", ep.Password)
 	if u302Status != 0x00 {
-		t.Fatalf("expected active user uuid-302 to authenticate, status=%d", u302Status)
+		_ = u302Conn.Close()
+		t.Fatalf("expected active user vless-node-2|uuid-302 to authenticate, status=%d", u302Status)
+	}
+	socks5Connect(t, u302Conn, tcpTarget)
+	multiMsg := []byte("multi-inbound-ok")
+	if _, err := u302Conn.Write(multiMsg); err != nil {
+		t.Fatal(err)
+	}
+	gotMulti := make([]byte, len(multiMsg))
+	if _, err := io.ReadFull(u302Conn, gotMulti); err != nil {
+		t.Fatal(err)
+	}
+	_ = u302Conn.Close()
+
+	wantMulti := int64(len(multiMsg))
+	multiDeadline := time.Now().Add(2 * time.Second)
+	var gotMultiStats [2]int64
+	for time.Now().Before(multiDeadline) {
+		snap := hook.Snapshot(false)
+		gotMultiStats = snap["vless-node-2"]["302"]
+		if gotMultiStats[0] == wantMulti && gotMultiStats[1] == wantMulti {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if gotMultiStats != [2]int64{wantMulti, wantMulti} {
+		t.Fatalf("snapshot[vless-node-2][302] = %v, want [%d %d]", gotMultiStats, wantMulti, wantMulti)
 	}
 }
 

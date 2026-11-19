@@ -86,17 +86,18 @@ type Options struct {
 //   - Dynamic per-UUID auth, accounting, bidirectional rate limiting & instant kick
 //   - Direct or chained SOCKS5 upstream forwarding (TCP + UDP)
 type Server struct {
-	opts     Options
-	hook     *core.TrafficHook
-	upstream upstreamDialer
-	ln       net.Listener
-	host     string
-	port     int
-	username string
-	password string
-	ctx      context.Context
-	cancel   context.CancelFunc
-	wg       sync.WaitGroup
+	opts       Options
+	hook       *core.TrafficHook
+	upstream   upstreamDialer
+	ln         net.Listener
+	host       string
+	port       int
+	username   string
+	password   string
+	inboundTag atomic.Value // stores string; allows updating discovered tag after engine.Start()
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
@@ -150,9 +151,26 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 		ctx:      ctx,
 		cancel:   cancel,
 	}
+	s.inboundTag.Store(opts.InboundTag)
 	s.wg.Add(1)
 	go s.acceptLoop()
 	return s, nil
+}
+
+// SetInboundTag updates the default inbound tag used for TrafficHook stats
+// attribution when dynamic usernames do not carry an explicit "<tag>|<user>" prefix.
+func (s *Server) SetInboundTag(tag string) {
+	if s == nil {
+		return
+	}
+	s.inboundTag.Store(strings.TrimSpace(tag))
+}
+
+func (s *Server) defaultInboundTag() string {
+	if v, ok := s.inboundTag.Load().(string); ok {
+		return v
+	}
+	return s.opts.InboundTag
 }
 
 func (s *Server) Endpoint() *core.EgressEndpoint {
@@ -188,8 +206,20 @@ func (s *Server) acceptLoop() {
 }
 
 type authIdentity struct {
-	rawUser   string
-	isDynamic bool
+	rawUser         string
+	inboundOverride string
+	isDynamic       bool
+}
+
+// splitDynamicIdentity splits an optional "<inboundTag>|<rawUser>" username
+// (used by multi-inbound adapters such as xray topology mode) into its inbound
+// tag override and raw user key. Single-inbound usernames without "|" return
+// ("", s).
+func splitDynamicIdentity(s string) (inboundOverride, rawUser string) {
+	if tag, user, ok := strings.Cut(s, "|"); ok && tag != "" && user != "" {
+		return tag, user
+	}
+	return "", s
 }
 
 func (s *Server) handleConn(conn net.Conn) {
@@ -300,11 +330,14 @@ func (s *Server) authenticateUserPass(conn net.Conn) (authIdentity, error) {
 		return authIdentity{rawUser: userStr, isDynamic: false}, nil
 	}
 
-	if s.opts.AllowDynamicUsers && s.hook != nil && s.hook.Users() != nil && s.hook.Users().IsActive(userStr) {
-		if _, err := conn.Write([]byte{socks5UserPassVersion, 0x00}); err != nil {
-			return authIdentity{}, err
+	if s.opts.AllowDynamicUsers && s.hook != nil && s.hook.Users() != nil {
+		inOverride, rawUser := splitDynamicIdentity(userStr)
+		if s.hook.Users().IsActive(rawUser) {
+			if _, err := conn.Write([]byte{socks5UserPassVersion, 0x00}); err != nil {
+				return authIdentity{}, err
+			}
+			return authIdentity{rawUser: rawUser, inboundOverride: inOverride, isDynamic: true}, nil
 		}
-		return authIdentity{rawUser: userStr, isDynamic: true}, nil
 	}
 
 	_, _ = conn.Write([]byte{socks5UserPassVersion, 0x01})
@@ -401,7 +434,11 @@ func (s *Server) sessionControls(ident authIdentity) (storage *counter.TrafficSt
 
 	shouldCount := (ident.isDynamic && s.opts.AccountDynamicUsers) || (!ident.isDynamic && s.opts.AccountTraffic && ident.rawUser != "")
 	if shouldCount {
-		storage = s.hook.Storage(s.opts.InboundTag, ident.rawUser)
+		tag := s.defaultInboundTag()
+		if ident.inboundOverride != "" {
+			tag = ident.inboundOverride
+		}
+		storage = s.hook.Storage(tag, ident.rawUser)
 	}
 	return storage, nodeRx, nodeTx, userRx, userTx
 }
