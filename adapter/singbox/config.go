@@ -1,0 +1,644 @@
+package singbox
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"mini-agent-shell/core"
+	"mini-agent-shell/panelapi"
+)
+
+const (
+	defaultConfigPath   = "/etc/sing-box/config.json"
+	defaultInboundTag   = "vless-in"
+	egressTagPrefix     = "mini-agent-shell-"
+	sharedEgressOutTag  = "mini-agent-shell-egress"
+	userEgressOutPrefix = "mini-agent-shell-u-"
+)
+
+type inboundMeta struct {
+	Tag      string
+	Type     string // vless, hysteria2, vmess, trojan, shadowsocks, tuic, anytls, socks, http, mixed
+	Flow     string
+	Index    int
+	HasUsers bool
+}
+
+type parsedConfigMeta struct {
+	Inbounds    []inboundMeta
+	ClashAPI    string
+	ClashSecret string
+}
+
+// MarshalConfigIR renders a core-agnostic ConfigIR into an official sing-box
+// v1.11/v1.12+ JSON configuration supporting VLESS+REALITY, Hysteria2, dual-node
+// setups, and multi-node topologies with Shadowsocks outbounds.
+func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
+	if len(ir.Inbounds) == 0 {
+		return nil, fmt.Errorf("config IR has no inbounds")
+	}
+	logLevel := strings.TrimSpace(ir.LogLevel)
+	if logLevel == "" {
+		logLevel = "warn"
+	} else if logLevel == "warning" {
+		logLevel = "warn"
+	}
+
+	inbounds := make([]map[string]any, 0, len(ir.Inbounds))
+	for _, in := range ir.Inbounds {
+		rendered, err := marshalInboundIR(in)
+		if err != nil {
+			return nil, err
+		}
+		inbounds = append(inbounds, rendered)
+	}
+
+	outbounds, err := marshalOutboundsIR(ir.Outbounds)
+	if err != nil {
+		return nil, err
+	}
+
+	rules := make([]map[string]any, 0, len(ir.Routes)+1)
+	for _, r := range ir.Routes {
+		inTag := strings.TrimSpace(r.InboundTag)
+		outTag := strings.TrimSpace(r.OutboundTag)
+		if inTag == "" || outTag == "" {
+			continue
+		}
+		if strings.EqualFold(outTag, "block") {
+			rules = append(rules, map[string]any{
+				"inbound": []string{inTag},
+				"action":  "reject",
+			})
+			continue
+		}
+		rules = append(rules, map[string]any{
+			"inbound":  []string{inTag},
+			"outbound": outTag,
+		})
+	}
+
+	route := map[string]any{
+		"rules": rules,
+	}
+	finalTag := strings.TrimSpace(ir.FinalOutbound)
+	if strings.EqualFold(finalTag, "block") {
+		// Modern sing-box 1.11+ syntax: reject unmatched traffic via final rule
+		// instead of deprecated `type: "block"` outbound.
+		rules = append(rules, map[string]any{"action": "reject"})
+		route["rules"] = rules
+		route["final"] = "direct"
+	} else {
+		if finalTag == "" {
+			finalTag = "direct"
+		}
+		route["final"] = finalTag
+	}
+
+	root := map[string]any{
+		"log": map[string]any{
+			"level":     logLevel,
+			"timestamp": true,
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route":     route,
+	}
+
+	return json.MarshalIndent(root, "", "  ")
+}
+
+func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
+	proto := strings.ToLower(strings.TrimSpace(in.Protocol))
+	if in.Port <= 0 || in.Port > 65535 {
+		return nil, fmt.Errorf("sing-box inbound %q has invalid port %d", in.Tag, in.Port)
+	}
+	listen := core.DefaultListen(strings.TrimSpace(in.Listen))
+
+	switch proto {
+	case "vless":
+		if dec := strings.TrimSpace(in.Decryption); dec != "" && dec != "none" {
+			return nil, fmt.Errorf("sing-box vless inbound does not support custom decryption %q (use -core xray for VLESS Encryption)", dec)
+		}
+		tag := strings.TrimSpace(in.Tag)
+		if tag == "" {
+			tag = defaultInboundTag
+		}
+		obj := map[string]any{
+			"type":        "vless",
+			"tag":         tag,
+			"listen":      listen,
+			"listen_port": in.Port,
+			"users":       []any{},
+		}
+		if in.Reality != nil {
+			serverName := in.Reality.ServerName
+			if serverName == "" && len(in.Reality.ServerNames) > 0 {
+				serverName = in.Reality.ServerNames[0]
+			}
+			handshakeHost := in.Reality.HandshakeHost
+			if handshakeHost == "" {
+				handshakeHost = serverName
+			}
+			handshakePort := in.Reality.HandshakePort
+			if handshakePort <= 0 {
+				handshakePort = 443
+			}
+			shortIDs := in.Reality.ShortIDs
+			if len(shortIDs) == 0 {
+				shortIDs = []string{""}
+			}
+			obj["tls"] = map[string]any{
+				"enabled":     true,
+				"server_name": serverName,
+				"reality": map[string]any{
+					"enabled": true,
+					"handshake": map[string]any{
+						"server":      handshakeHost,
+						"server_port": handshakePort,
+					},
+					"private_key": in.Reality.PrivateKey,
+					"short_id":    shortIDs,
+				},
+			}
+		} else if in.TLS != nil {
+			obj["tls"] = marshalTLSIR(in.TLS)
+		}
+		return obj, nil
+
+	case "hysteria2", "hysteria", "hy2":
+		tag := strings.TrimSpace(in.Tag)
+		if tag == "" {
+			tag = "hy2-in"
+		}
+		obj := map[string]any{
+			"type":        "hysteria2",
+			"tag":         tag,
+			"listen":      listen,
+			"listen_port": in.Port,
+			"users":       []any{},
+		}
+		if in.UpMbps > 0 {
+			obj["up_mbps"] = in.UpMbps
+		}
+		if in.DownMbps > 0 {
+			obj["down_mbps"] = in.DownMbps
+		}
+		if in.IgnoreClientBandwidth {
+			obj["ignore_client_bandwidth"] = true
+		}
+		if in.ObfsType != "" && in.ObfsPassword != "" {
+			obj["obfs"] = map[string]any{
+				"type":     in.ObfsType,
+				"password": in.ObfsPassword,
+			}
+		}
+		if in.TLS != nil {
+			obj["tls"] = marshalTLSIR(in.TLS)
+		}
+		return obj, nil
+
+	default:
+		return nil, fmt.Errorf("sing-box adapter MarshalConfig does not support inbound protocol %q", in.Protocol)
+	}
+}
+
+func marshalTLSIR(t *core.TLSIR) map[string]any {
+	m := map[string]any{
+		"enabled":          true,
+		"certificate_path": t.CertPath,
+		"key_path":         t.KeyPath,
+	}
+	if t.ServerName != "" {
+		m["server_name"] = t.ServerName
+	}
+	if len(t.ALPN) > 0 {
+		m["alpn"] = t.ALPN
+	}
+	return m
+}
+
+func marshalOutboundsIR(outbounds []core.OutboundIR) ([]map[string]any, error) {
+	out := make([]map[string]any, 0, len(outbounds))
+	hasDirect := false
+	for _, ob := range outbounds {
+		switch strings.ToLower(strings.TrimSpace(ob.Protocol)) {
+		case "direct", "freedom":
+			hasDirect = true
+			out = append(out, map[string]any{
+				"type": "direct",
+				"tag":  ob.Tag,
+			})
+		case "block", "blackhole":
+			// Omitted from outbounds: sing-box 1.11+ uses `action: "reject"` route rules.
+			continue
+		case "shadowsocks", "ss":
+			if ob.Server == "" || ob.Port <= 0 || ob.Method == "" || ob.Password == "" {
+				return nil, fmt.Errorf("shadowsocks outbound %q requires server, port, method, and password", ob.Tag)
+			}
+			item := map[string]any{
+				"type":        "shadowsocks",
+				"tag":         ob.Tag,
+				"server":      ob.Server,
+				"server_port": ob.Port,
+				"method":      ob.Method,
+				"password":    ob.Password,
+			}
+			if ob.Plugin != "" {
+				item["plugin"] = ob.Plugin
+			}
+			if ob.PluginOpts != "" {
+				item["plugin_opts"] = ob.PluginOpts
+			}
+			out = append(out, item)
+		default:
+			return nil, fmt.Errorf("unsupported sing-box outbound protocol %q", ob.Protocol)
+		}
+	}
+	if !hasDirect {
+		out = append([]map[string]any{{"type": "direct", "tag": "direct"}}, out...)
+	}
+	return out, nil
+}
+
+func parseSingboxConfig(raw []byte) (map[string]any, parsedConfigMeta, error) {
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, parsedConfigMeta{}, fmt.Errorf("parse sing-box config json: %w", err)
+	}
+	if cfg == nil {
+		return nil, parsedConfigMeta{}, fmt.Errorf("empty sing-box config json")
+	}
+
+	meta := parsedConfigMeta{}
+	if exp, ok := cfg["experimental"].(map[string]any); ok {
+		if clash, ok := exp["clash_api"].(map[string]any); ok {
+			if ctrl, ok := clash["external_controller"].(string); ok {
+				meta.ClashAPI = strings.TrimSpace(ctrl)
+			}
+			if sec, ok := clash["secret"].(string); ok {
+				meta.ClashSecret = strings.TrimSpace(sec)
+			}
+		}
+	}
+
+	rawInbounds, _ := cfg["inbounds"].([]any)
+	for i, item := range rawInbounds {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		typ := strings.ToLower(strings.TrimSpace(stringField(m, "type")))
+		tag := strings.TrimSpace(stringField(m, "tag"))
+		if tag == "" || !isManageableInboundType(typ) {
+			continue
+		}
+		flow := detectVLESSFlow(m, typ)
+		meta.Inbounds = append(meta.Inbounds, inboundMeta{
+			Tag:   tag,
+			Type:  typ,
+			Flow:  flow,
+			Index: i,
+		})
+	}
+	return cfg, meta, nil
+}
+
+func isManageableInboundType(typ string) bool {
+	switch typ {
+	case "vless", "hysteria2", "vmess", "trojan", "shadowsocks", "tuic", "anytls", "socks", "http", "mixed":
+		return true
+	default:
+		return false
+	}
+}
+
+func detectVLESSFlow(inb map[string]any, typ string) string {
+	if typ != "vless" {
+		return ""
+	}
+	if users, ok := inb["users"].([]any); ok {
+		for _, u := range users {
+			if um, ok := u.(map[string]any); ok {
+				if f := strings.TrimSpace(stringField(um, "flow")); f != "" {
+					return f
+				}
+			}
+		}
+	}
+	// If REALITY is enabled and no explicit flow was present on an empty users list,
+	// default to xtls-rprx-vision (matching Xboard VLESS+REALITY subscriptions).
+	if tlsObj, ok := inb["tls"].(map[string]any); ok {
+		if realityObj, ok := tlsObj["reality"].(map[string]any); ok {
+			if enabled, ok := realityObj["enabled"].(bool); ok && enabled {
+				return "xtls-rprx-vision"
+			}
+		}
+	}
+	return ""
+}
+
+func applyHY2Tuning(cfg map[string]any, tuning core.HY2Tuning) {
+	if !tuning.Enabled {
+		return
+	}
+	rawInbounds, _ := cfg["inbounds"].([]any)
+	for _, item := range rawInbounds {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(stringField(m, "type"), "hysteria2") {
+			continue
+		}
+		if tuning.UpMbps > 0 {
+			m["up_mbps"] = tuning.UpMbps
+		}
+		if tuning.DownMbps > 0 {
+			m["down_mbps"] = tuning.DownMbps
+		}
+		if tuning.IgnoreClientBandwidth {
+			m["ignore_client_bandwidth"] = true
+		}
+	}
+}
+
+func cloneConfigMap(src map[string]any) (map[string]any, error) {
+	b, err := json.Marshal(src)
+	if err != nil {
+		return nil, err
+	}
+	var dst map[string]any
+	if err := json.Unmarshal(b, &dst); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// buildInboundUsers renders panel users into sing-box's protocol-specific `users[]`
+// array. When 0 panel users exist, a 256-bit unguessable `__empty_<rand>` placeholder
+// is emitted so auth-optional protocols (socks/http/mixed/shadowsocks) stay fail-closed.
+func buildInboundUsers(meta inboundMeta, users []panelapi.User, emailFn func(panelapi.User) string) ([]map[string]any, error) {
+	out := make([]map[string]any, 0, len(users))
+	seen := make(map[string]struct{}, len(users))
+
+	for _, u := range users {
+		email := emailFn(u)
+		if email == "" {
+			continue
+		}
+		if _, dup := seen[email]; dup {
+			continue
+		}
+		seen[email] = struct{}{}
+
+		pass := firstNonEmpty(u.Password, u.UUID)
+		uuid := strings.TrimSpace(u.UUID)
+
+		switch meta.Type {
+		case "vless":
+			if uuid == "" {
+				continue
+			}
+			entry := map[string]any{
+				"name": email,
+				"uuid": uuid,
+			}
+			if meta.Flow != "" {
+				entry["flow"] = meta.Flow
+			}
+			out = append(out, entry)
+		case "vmess":
+			if uuid == "" {
+				continue
+			}
+			out = append(out, map[string]any{
+				"name":    email,
+				"uuid":    uuid,
+				"alterId": 0,
+			})
+		case "hysteria2", "trojan", "shadowsocks", "anytls":
+			if pass == "" {
+				continue
+			}
+			out = append(out, map[string]any{
+				"name":     email,
+				"password": pass,
+			})
+		case "tuic":
+			if uuid == "" || pass == "" {
+				continue
+			}
+			out = append(out, map[string]any{
+				"name":     email,
+				"uuid":     uuid,
+				"password": pass,
+			})
+		case "socks", "http", "mixed":
+			if pass == "" {
+				continue
+			}
+			out = append(out, map[string]any{
+				"username": email,
+				"password": pass,
+			})
+		}
+	}
+
+	if len(out) == 0 {
+		placeholder, err := buildEmptyPlaceholderUser(meta)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, placeholder)
+	}
+	return out, nil
+}
+
+func buildEmptyPlaceholderUser(meta inboundMeta) (map[string]any, error) {
+	var b [40]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, fmt.Errorf("generate placeholder sing-box user: %w", err)
+	}
+	name := "__empty_" + hex.EncodeToString(b[:8])
+	pass := hex.EncodeToString(b[8:40])
+	// Format a valid RFC 4122 v4 UUID from random bytes so sing-box UUID validation passes.
+	uBytes := b[8:24]
+	uBytes[6] = (uBytes[6] & 0x0f) | 0x40
+	uBytes[8] = (uBytes[8] & 0x3f) | 0x80
+	fakeUUID := fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		uBytes[0:4], uBytes[4:6], uBytes[6:8], uBytes[8:10], uBytes[10:16])
+
+	switch meta.Type {
+	case "vless":
+		entry := map[string]any{"name": name, "uuid": fakeUUID}
+		if meta.Flow != "" {
+			entry["flow"] = meta.Flow
+		}
+		return entry, nil
+	case "vmess":
+		return map[string]any{"name": name, "uuid": fakeUUID, "alterId": 0}, nil
+	case "tuic":
+		return map[string]any{"name": name, "uuid": fakeUUID, "password": pass}, nil
+	case "socks", "http", "mixed":
+		return map[string]any{"username": name, "password": pass}, nil
+	default:
+		return map[string]any{"name": name, "password": pass}, nil
+	}
+}
+
+// stripManagedEgress removes all `mini-agent-shell-*` outbounds and route rules
+// from cfg in-place so repeated renders are idempotent and Close() cleanly detaches.
+func stripManagedEgress(cfg map[string]any) {
+	if rawOuts, ok := cfg["outbounds"].([]any); ok {
+		kept := make([]any, 0, len(rawOuts))
+		for _, item := range rawOuts {
+			if m, ok := item.(map[string]any); ok {
+				if strings.HasPrefix(stringField(m, "tag"), egressTagPrefix) {
+					continue
+				}
+			}
+			kept = append(kept, item)
+		}
+		cfg["outbounds"] = kept
+	}
+	if route, ok := cfg["route"].(map[string]any); ok {
+		if rawRules, ok := route["rules"].([]any); ok {
+			kept := make([]any, 0, len(rawRules))
+			for _, item := range rawRules {
+				if m, ok := item.(map[string]any); ok {
+					if strings.HasPrefix(stringField(m, "outbound"), egressTagPrefix) {
+						continue
+					}
+				}
+				kept = append(kept, item)
+			}
+			route["rules"] = kept
+		}
+	}
+}
+
+type egressUserTarget struct {
+	InboundTag string
+	Email      string
+}
+
+// injectEgressIntoConfig appends shell SOCKS5 outbound(s) and inserts matching
+// route rules right after any leading non-routing rules (e.g. action="sniff",
+// action="resolve", or protocol="dns" hijack rules) so sniffing continues to work.
+func injectEgressIntoConfig(cfg map[string]any, ep *core.EgressEndpoint, managedTags []string, perUserTargets []egressUserTarget) {
+	if ep == nil || ep.Host == "" || ep.Port <= 0 {
+		return
+	}
+	stripManagedEgress(cfg)
+
+	rawOuts, _ := cfg["outbounds"].([]any)
+	newRules := make([]any, 0)
+
+	if ep.UserPassthrough {
+		seenEmail := make(map[string]struct{}, len(perUserTargets))
+		for _, t := range perUserTargets {
+			if t.Email == "" {
+				continue
+			}
+			if _, dup := seenEmail[t.Email]; dup {
+				continue
+			}
+			seenEmail[t.Email] = struct{}{}
+			outTag := egressUserOutboundTag(t.Email)
+			rawOuts = append(rawOuts, buildSocksOutbound(outTag, ep.Host, ep.Port, t.Email, ep.Password))
+			newRules = append(newRules, map[string]any{
+				"inbound":   []string{t.InboundTag},
+				"auth_user": []string{t.Email},
+				"outbound":  outTag,
+			})
+		}
+	} else {
+		rawOuts = append(rawOuts, buildSocksOutbound(sharedEgressOutTag, ep.Host, ep.Port, ep.Username, ep.Password))
+		newRules = append(newRules, map[string]any{
+			"inbound":  append([]string(nil), managedTags...),
+			"outbound": sharedEgressOutTag,
+		})
+	}
+	cfg["outbounds"] = rawOuts
+
+	route, ok := cfg["route"].(map[string]any)
+	if !ok || route == nil {
+		route = map[string]any{}
+		cfg["route"] = route
+	}
+	existingRules, _ := route["rules"].([]any)
+
+	// Preserve leading pre-routing action rules (sniff / resolve / hijack-dns).
+	insertIdx := 0
+	for insertIdx < len(existingRules) {
+		m, ok := existingRules[insertIdx].(map[string]any)
+		if !ok {
+			break
+		}
+		action := strings.ToLower(strings.TrimSpace(stringField(m, "action")))
+		if action == "sniff" || action == "resolve" || action == "hijack-dns" {
+			insertIdx++
+			continue
+		}
+		break
+	}
+
+	merged := make([]any, 0, len(existingRules)+len(newRules))
+	merged = append(merged, existingRules[:insertIdx]...)
+	merged = append(merged, newRules...)
+	merged = append(merged, existingRules[insertIdx:]...)
+	route["rules"] = merged
+}
+
+func buildSocksOutbound(tag, host string, port int, user, pass string) map[string]any {
+	ob := map[string]any{
+		"type":        "socks",
+		"tag":         tag,
+		"server":      host,
+		"server_port": port,
+		"version":     "5",
+	}
+	if user != "" && pass != "" {
+		ob["username"] = user
+		ob["password"] = pass
+	}
+	return ob
+}
+
+func egressUserOutboundTag(email string) string {
+	sum := sha256.Sum256([]byte(email))
+	return userEgressOutPrefix + hex.EncodeToString(sum[:8])
+}
+
+func resolveSingboxUserKey(u panelapi.User) string {
+	if strings.TrimSpace(u.UUID) != "" {
+		return strings.TrimSpace(u.UUID)
+	}
+	if strings.TrimSpace(u.Name) != "" {
+		return strings.TrimSpace(u.Name)
+	}
+	if u.ID > 0 {
+		return strconv.Itoa(u.ID)
+	}
+	return ""
+}
+
+func stringField(m map[string]any, key string) string {
+	v, _ := m[key].(string)
+	return v
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

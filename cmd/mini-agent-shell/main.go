@@ -21,6 +21,7 @@ import (
 	"time"
 
 	_ "mini-agent-shell/adapter/mita"
+	_ "mini-agent-shell/adapter/singbox"
 	_ "mini-agent-shell/adapter/xray"
 	"mini-agent-shell/core"
 	"mini-agent-shell/egress"
@@ -287,15 +288,15 @@ func main() {
 		}
 	}
 
-	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita, xray)")
-	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita, xray)")
-	coreAPI := flag.String("core-api", "", "optional external core control API address (e.g. 127.0.0.1:10085 for xray; empty auto-detects from -config or adapter default)")
+	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita, xray, singbox)")
+	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita, xray, sing-box)")
+	coreAPI := flag.String("core-api", "", "optional external core control API address (e.g. 127.0.0.1:10085 for xray, 127.0.0.1:9090 for sing-box clash_api; empty auto-detects)")
 	execStart := flag.String("exec-start", "", "optional command to start the external binary if not managed by systemd")
-	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode")
+	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode (singbox defaults to /etc/sing-box/config.json)")
 	inboundTag := flag.String("inbound-tag", "", "optional inbound tag filter/override for traffic stats attribution")
 	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress control proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps, -upstream, or -egress-user-passthrough is set)")
 	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
-	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray; injects $USER for patched mita)")
+	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray & singbox; injects $USER for patched mita)")
 	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
