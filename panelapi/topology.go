@@ -53,6 +53,8 @@ func normalizeNodeType(nodeType string) string {
 		return "vless"
 	case "hy2", "hysteria", "hysteria2":
 		return "hysteria"
+	case "mieru":
+		return "mieru"
 	default:
 		return strings.ToLower(strings.TrimSpace(nodeType))
 	}
@@ -114,7 +116,7 @@ func (t Topology) Validate() error {
 			return fmt.Errorf("nodes[%d]: %w", i, err)
 		}
 		switch normalizeNodeType(node.NodeType) {
-		case "vless", "hysteria":
+		case "vless", "hysteria", "mieru":
 		default:
 			return fmt.Errorf("nodes[%d].node_type %q is unsupported", i, node.NodeType)
 		}
@@ -144,10 +146,14 @@ func (t Topology) Validate() error {
 }
 
 func (n NodeSpec) PanelNodeType() string {
-	if normalizeNodeType(n.NodeType) == "hysteria" {
+	switch normalizeNodeType(n.NodeType) {
+	case "hysteria":
 		return "hysteria"
+	case "mieru":
+		return "mieru"
+	default:
+		return "vless"
 	}
-	return "vless"
 }
 
 func (n NodeSpec) NumericID() (int, bool) {

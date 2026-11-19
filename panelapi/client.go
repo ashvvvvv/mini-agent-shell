@@ -100,6 +100,8 @@ func (c *Client) matchesInbound(tag string) bool {
 		return tag == "vless-in"
 	case "hy2", "hysteria", "hysteria2":
 		return tag == "hy2-in"
+	case "mieru":
+		return tag == "mieru-in"
 	default:
 		return strings.Contains(strings.ToLower(tag), strings.ToLower(c.NodeType))
 	}

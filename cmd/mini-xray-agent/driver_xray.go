@@ -1,4 +1,4 @@
-//go:build !core_custom
+//go:build !core_custom && !with_mieru
 
 package main
 
@@ -8,6 +8,6 @@ import (
 )
 
 // activeDriver selects the proxy core implementation for the shell.
-// To replace Xray with sing-box or another core, provide another file with
-// a core.Driver implementation and build with `-tags core_custom` (or swap this import).
+// Build with `-tags with_mieru` to switch to the embedded Mieru core driver,
+// or `-tags core_custom` to plug in another core.Driver implementation.
 var activeDriver core.Driver = xray.NewDriver()

@@ -169,15 +169,20 @@ func printCapabilities() {
 }
 
 func runXboardGenerateConfig(args []string) int {
+	defaultMode := "vless"
+	if activeDriver.Name() == "mieru" {
+		defaultMode = "mieru"
+	}
 	fs := flag.NewFlagSet("xboard-generate-config", flag.ContinueOnError)
 	var opts core.XboardGenerateOptions
 	fs.StringVar(&opts.PanelURL, "panel-url", "", "Panel API base URL")
 	fs.StringVar(&opts.PanelToken, "panel-token", "", "Panel API node token")
 	fs.StringVar(&opts.PanelNodeID, "panel-node-id", "", "Panel API node id for single-node mode")
 	fs.StringVar(&opts.PanelNodeType, "panel-node-type", "", "deprecated; use --node-mode")
-	fs.StringVar(&opts.NodeMode, "node-mode", "vless", "node mode: vless, hy2, both")
+	fs.StringVar(&opts.NodeMode, "node-mode", defaultMode, "node mode: vless, hy2, both, mieru")
 	fs.StringVar(&opts.VLESSNodeID, "vless-node-id", "", "VLESS Reality node id; default uses --panel-node-id")
 	fs.StringVar(&opts.HY2NodeID, "hy2-node-id", "", "HY2 node id; default uses --panel-node-id")
+	fs.StringVar(&opts.MieruNodeID, "mieru-node-id", "", "Mieru node id; default uses --panel-node-id")
 	fs.StringVar(&opts.Out, "out", "config.generated.json", "output core config path")
 	fs.StringVar(&opts.NodeTypeOutPath, "node-type-out", "", "optional file to write selected node mode")
 	fs.StringVar(&opts.CertPath, "cert", "", "HY2 certificate path; default is cert.pem next to --out")
@@ -193,7 +198,7 @@ func runXboardGenerateConfig(args []string) int {
 		opts.NodeMode = core.NormalizeNodeMode(opts.PanelNodeType)
 	}
 	if opts.NodeMode == "" {
-		opts.NodeMode = "vless"
+		opts.NodeMode = defaultMode
 	}
 	mode, err := core.GenerateXboardConfig(context.Background(), activeDriver, opts)
 	if err != nil {
@@ -215,13 +220,17 @@ func main() {
 		}
 	}
 
+	defaultPanelNodeType := "vless"
+	if activeDriver.Name() == "mieru" {
+		defaultPanelNodeType = "mieru"
+	}
 	config := flag.String("config", "config.json", "core config path")
 	api := flag.String("api", "unix:/tmp/mini-xray-agent.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
 	panelToken := flag.String("panel-token", "", "Panel API node token")
 	panelNodeID := flag.String("panel-node-id", "", "Panel API node id")
-	panelNodeType := flag.String("panel-node-type", "vless", "Panel API node type")
+	panelNodeType := flag.String("panel-node-type", defaultPanelNodeType, "Panel API node type")
 	panelHY2NodeID := flag.String("panel-hy2-node-id", "", "Panel API HY2 node id for dual-node installs")
 	panelHY2NodeType := flag.String("panel-hy2-node-type", "hysteria", "Panel API HY2 node type")
 	panelEvery := flag.Duration("panel-every", time.Minute, "Panel API sync interval")

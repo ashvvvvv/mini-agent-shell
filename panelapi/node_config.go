@@ -89,7 +89,116 @@ type NodeConfig struct {
 	IgnoreClientBandwidth bool               `json:"ignore_client_bandwidth,omitempty"`
 	Obfs                  string             `json:"obfs,omitempty"`
 	ObfsPassword          string             `json:"obfs-password,omitempty"`
+	Transport             string             `json:"transport,omitempty"`
+	Ports                 string             `json:"ports,omitempty"`
+	PortRange             string             `json:"port_range,omitempty"`
+	PortRangeDash         string             `json:"port-range,omitempty"`
+	MTU                   int                `json:"mtu,omitempty"`
+	Multiplexing          string             `json:"multiplexing,omitempty"`
+	TrafficPattern        string             `json:"traffic_pattern,omitempty"`
+	ProtocolSettings      map[string]any     `json:"protocol_settings,omitempty"`
 	BaseConfig            BaseConfig         `json:"base_config,omitempty"`
+}
+
+// MieruSettings holds normalized Mieru node settings extracted from either
+// top-level UniProxy fields or nested protocol_settings.
+type MieruSettings struct {
+	Transport      string
+	PortRange      string
+	MTU            int
+	Multiplexing   string
+	TrafficPattern string
+}
+
+// EffectiveMieruSettings extracts Mieru configuration regardless of whether
+// the panel encoded fields at top level or inside protocol_settings.
+func (n NodeConfig) EffectiveMieruSettings() MieruSettings {
+	strVal := func(keys ...string) string {
+		for _, k := range keys {
+			if n.ProtocolSettings == nil {
+				continue
+			}
+			if v, ok := n.ProtocolSettings[k]; ok && v != nil {
+				switch val := v.(type) {
+				case string:
+					if s := strings.TrimSpace(val); s != "" {
+						return s
+					}
+				case float64:
+					if val > 0 {
+						return strconv.Itoa(int(val))
+					}
+				}
+			}
+		}
+		return ""
+	}
+	intVal := func(keys ...string) int {
+		for _, k := range keys {
+			if n.ProtocolSettings == nil {
+				continue
+			}
+			if v, ok := n.ProtocolSettings[k]; ok && v != nil {
+				switch val := v.(type) {
+				case float64:
+					if int(val) > 0 {
+						return int(val)
+					}
+				case int:
+					if val > 0 {
+						return val
+					}
+				case string:
+					if i, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && i > 0 {
+						return i
+					}
+				}
+			}
+		}
+		return 0
+	}
+
+	transport := strings.TrimSpace(n.Transport)
+	if transport == "" {
+		transport = strVal("transport", "protocol")
+	}
+	if transport == "" {
+		transport = "TCP"
+	}
+
+	portRange := strings.TrimSpace(n.Ports)
+	if portRange == "" {
+		portRange = strings.TrimSpace(n.PortRange)
+	}
+	if portRange == "" {
+		portRange = strings.TrimSpace(n.PortRangeDash)
+	}
+	if portRange == "" {
+		portRange = strVal("ports", "port_range", "port-range")
+	}
+
+	mtu := n.MTU
+	if mtu <= 0 {
+		mtu = intVal("mtu")
+	}
+
+	mux := strings.TrimSpace(n.Multiplexing)
+	if mux == "" {
+		mux = strVal("multiplexing")
+	}
+
+	tp := strings.TrimSpace(n.TrafficPattern)
+	if tp == "" {
+		tp = strVal("traffic_pattern", "trafficPattern")
+	}
+
+	return MieruSettings{
+		Transport:      transport,
+		PortRange:      portRange,
+		MTU:            mtu,
+		Multiplexing:   mux,
+		TrafficPattern: tp,
+	}
 }
 
 // EffectiveTLSSettings returns the populated TLSSettings regardless of whether
@@ -199,7 +308,7 @@ func decodeNodeConfig(raw json.RawMessage) (NodeConfig, error) {
 
 func ProbeNodeConfig(ctx context.Context, baseURL, token, nodeID string) (string, NodeConfig, error) {
 	var lastErr error
-	for _, nodeType := range []string{"vless", "hysteria2", "hysteria"} {
+	for _, nodeType := range []string{"vless", "hysteria2", "hysteria", "mieru"} {
 		cfg, err := NewClient(baseURL, token, nodeID, nodeType).FetchNodeConfig(ctx)
 		if err == nil {
 			return nodeType, cfg, nil

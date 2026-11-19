@@ -112,6 +112,8 @@ func ValidateNodeProtocol(node panelapi.NodeSpec, cfg panelapi.NodeConfig) error
 			return "vless"
 		case "hy2", "hysteria", "hysteria2":
 			return "hysteria"
+		case "mieru":
+			return "mieru"
 		default:
 			return strings.ToLower(strings.TrimSpace(p))
 		}
@@ -132,6 +134,8 @@ func InboundIRFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions
 			return InboundIR{}, fmt.Errorf("unsupported hysteria version %d", cfg.Version)
 		}
 		return hy2InboundIR(cfg, opts)
+	case "mieru":
+		return mieruInboundIR(cfg)
 	default:
 		return InboundIR{}, fmt.Errorf("unsupported node protocol %q", cfg.Protocol)
 	}
@@ -233,6 +237,99 @@ func hy2InboundIR(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (InboundI
 		IgnoreClientBandwidth: cfg.IgnoreClientBandwidth,
 		ObfsType:              obfsType,
 		ObfsPassword:          obfsPassword,
+	}, nil
+}
+
+func parseMieruTransports(raw string) ([]string, error) {
+	v := strings.ToUpper(strings.TrimSpace(raw))
+	if v == "" || v == "TCP" {
+		return []string{"TCP"}, nil
+	}
+	if v == "UDP" {
+		return []string{"UDP"}, nil
+	}
+	if v == "BOTH" || v == "ALL" || v == "TCP+UDP" || v == "UDP+TCP" || v == "TCP/UDP" || v == "UDP/TCP" {
+		return []string{"TCP", "UDP"}, nil
+	}
+	var out []string
+	seen := make(map[string]bool, 2)
+	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == '+' || r == '/' || r == ' ' }) {
+		if part != "TCP" && part != "UDP" {
+			return nil, fmt.Errorf("unsupported mieru transport %q", raw)
+		}
+		if !seen[part] {
+			seen[part] = true
+			out = append(out, part)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"TCP"}, nil
+	}
+	return out, nil
+}
+
+func mieruInboundIR(cfg panelapi.NodeConfig) (InboundIR, error) {
+	ms := cfg.EffectiveMieruSettings()
+	transports, err := parseMieruTransports(ms.Transport)
+	if err != nil {
+		return InboundIR{}, err
+	}
+
+	var bindings []MieruPortBindingIR
+	if ms.PortRange != "" {
+		for _, tok := range strings.Split(ms.PortRange, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			if strings.Contains(tok, "-") {
+				for _, tr := range transports {
+					bindings = append(bindings, MieruPortBindingIR{
+						PortRange: tok,
+						Protocol:  tr,
+					})
+				}
+			} else {
+				p, err := strconv.Atoi(tok)
+				if err != nil || p < 1 || p > 65535 {
+					return InboundIR{}, fmt.Errorf("invalid mieru port %q", tok)
+				}
+				for _, tr := range transports {
+					bindings = append(bindings, MieruPortBindingIR{
+						Port:     p,
+						Protocol: tr,
+					})
+				}
+			}
+		}
+	}
+	if len(bindings) == 0 {
+		if cfg.ServerPort <= 0 || cfg.ServerPort > 65535 {
+			return InboundIR{}, fmt.Errorf("mieru server_port or port_range is missing")
+		}
+		for _, tr := range transports {
+			bindings = append(bindings, MieruPortBindingIR{
+				Port:     cfg.ServerPort,
+				Protocol: tr,
+			})
+		}
+	}
+
+	primaryPort := cfg.ServerPort
+	if primaryPort <= 0 && len(bindings) > 0 {
+		primaryPort = bindings[0].Port
+	}
+
+	return InboundIR{
+		Tag:      "mieru-in",
+		Protocol: "mieru",
+		Listen:   DefaultListen(cfg.ListenIP),
+		Port:     primaryPort,
+		Mieru: &MieruIR{
+			PortBindings:   bindings,
+			MTU:            ms.MTU,
+			TrafficPattern: ms.TrafficPattern,
+		},
 	}, nil
 }
 
@@ -390,8 +487,22 @@ func FetchXboardConfigIR(ctx context.Context, opts XboardGenerateOptions) (strin
 			return "", ConfigIR{}, err
 		}
 		inbounds = append(inbounds, vlessInbound, hy2Inbound)
+	case "mieru":
+		id := firstNonEmpty(opts.MieruNodeID, opts.PanelNodeID)
+		if id == "" {
+			return "", ConfigIR{}, fmt.Errorf("mieru mode requires --panel-node-id or --mieru-node-id")
+		}
+		cfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, id, "mieru").FetchNodeConfig(ctx)
+		if err != nil {
+			return "", ConfigIR{}, err
+		}
+		inbound, err := InboundIRFromNodeConfig(cfg, opts)
+		if err != nil {
+			return "", ConfigIR{}, err
+		}
+		inbounds = append(inbounds, inbound)
 	default:
-		return "", ConfigIR{}, fmt.Errorf("--node-mode must be vless, hy2, or both")
+		return "", ConfigIR{}, fmt.Errorf("--node-mode must be vless, hy2, both, or mieru")
 	}
 	return mode, BuildConfigIRFromInbounds(inbounds), nil
 }

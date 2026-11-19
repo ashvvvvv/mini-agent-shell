@@ -40,6 +40,7 @@ type XboardGenerateOptions struct {
 	NodeMode        string
 	VLESSNodeID     string
 	HY2NodeID       string
+	MieruNodeID     string
 	Out             string
 	NodeTypeOutPath string
 	CertPath        string
@@ -52,6 +53,8 @@ func NormalizeNodeMode(v string) string {
 		return "vless"
 	case "hy2", "hysteria", "hysteria2":
 		return "hy2"
+	case "mieru":
+		return "mieru"
 	case "both", "dual", "all":
 		return "both"
 	default:
@@ -74,6 +77,7 @@ type BuildCapabilities struct {
 	CoreType            string `json:"core_type"`
 	VLESSInbound        bool   `json:"vless_inbound"`
 	Hysteria2Inbound    bool   `json:"hysteria2_inbound"`
+	MieruInbound        bool   `json:"mieru_inbound"`
 	ShadowsocksOutbound bool   `json:"shadowsocks_outbound"`
 	DirectOutbound      bool   `json:"direct_outbound"`
 	UserRateLimit       bool   `json:"user_rate_limit"`
@@ -89,6 +93,10 @@ func ValidateTopologyCapabilities(topology panelapi.Topology, caps BuildCapabili
 		case "hysteria":
 			if !caps.Hysteria2Inbound {
 				return fmt.Errorf("build %q does not include hysteria2 inbound", caps.BuildID)
+			}
+		case "mieru":
+			if !caps.MieruInbound {
+				return fmt.Errorf("build %q does not include mieru inbound", caps.BuildID)
 			}
 		}
 		if strings.EqualFold(node.Outbound.Type, "shadowsocks") || strings.EqualFold(node.Outbound.Type, "ss") {

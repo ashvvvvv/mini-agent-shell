@@ -30,6 +30,25 @@ type InboundIR struct {
 	IgnoreClientBandwidth bool   `json:"ignore_client_bandwidth,omitempty"`
 	ObfsType              string `json:"obfs_type,omitempty"`
 	ObfsPassword          string `json:"obfs_password,omitempty"`
+
+	// Mieru fields
+	Mieru *MieruIR `json:"mieru,omitempty"`
+}
+
+// MieruPortBindingIR represents one Mieru port or port-range listener binding.
+type MieruPortBindingIR struct {
+	Port      int    `json:"port,omitempty"`
+	PortRange string `json:"port_range,omitempty"`
+	Protocol  string `json:"protocol"` // "TCP" or "UDP"
+}
+
+// MieruIR holds normalized Mieru server inbound parameters.
+type MieruIR struct {
+	PortBindings        []MieruPortBindingIR `json:"port_bindings"`
+	MTU                 int                  `json:"mtu,omitempty"`
+	TrafficPattern      string               `json:"traffic_pattern,omitempty"`
+	TCPIdleTimeout      string               `json:"tcp_idle_timeout,omitempty"`
+	UserHintIsMandatory bool                 `json:"user_hint_is_mandatory,omitempty"`
 }
 
 // RealityIR holds normalized REALITY TLS camouflage parameters.

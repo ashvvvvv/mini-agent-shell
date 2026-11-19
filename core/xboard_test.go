@@ -200,3 +200,51 @@ func TestBuildTopologyConfigIR(t *testing.T) {
 		t.Fatalf("expected protocol mismatch error, got %v", err)
 	}
 }
+
+func TestBuildSingleNodeAndTopologyIR_Mieru(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := panelapi.NodeConfig{
+		Protocol:   "mieru",
+		ListenIP:   "::",
+		ServerPort: 20000,
+		ProtocolSettings: map[string]any{
+			"transport":  "TCP+UDP",
+			"port_range": "20000-20005",
+			"mtu":        1400,
+		},
+	}
+
+	ir, err := BuildSingleNodeIR(cfg, XboardGenerateOptions{Out: filepath.Join(tmpDir, "config.json")})
+	if err != nil {
+		t.Fatalf("BuildSingleNodeIR mieru: %v", err)
+	}
+	if len(ir.Inbounds) != 1 {
+		t.Fatalf("len(Inbounds) = %d, want 1", len(ir.Inbounds))
+	}
+	in := ir.Inbounds[0]
+	if in.Protocol != "mieru" || in.Tag != "mieru-in" || in.Listen != "0.0.0.0" {
+		t.Fatalf("unexpected mieru inbound: %+v", in)
+	}
+	if in.Mieru == nil || len(in.Mieru.PortBindings) != 2 || in.Mieru.MTU != 1400 {
+		t.Fatalf("unexpected mieru settings: %+v", in.Mieru)
+	}
+	if in.Mieru.PortBindings[0].PortRange != "20000-20005" || in.Mieru.PortBindings[0].Protocol != "TCP" {
+		t.Fatalf("unexpected port binding[0]: %+v", in.Mieru.PortBindings[0])
+	}
+	if in.Mieru.PortBindings[1].PortRange != "20000-20005" || in.Mieru.PortBindings[1].Protocol != "UDP" {
+		t.Fatalf("unexpected port binding[1]: %+v", in.Mieru.PortBindings[1])
+	}
+
+	mNode := panelapi.NodeSpec{
+		NodeID:   "31",
+		NodeType: "mieru",
+		Outbound: panelapi.OutboundSpec{Type: "direct"},
+	}
+	topo := panelapi.Topology{Nodes: []panelapi.NodeSpec{mNode}}
+	if err := ValidateTopologyCapabilities(topo, BuildCapabilities{BuildID: "vless-direct", VLESSInbound: true}); err == nil {
+		t.Fatal("expected ValidateTopologyCapabilities to reject mieru on vless-only build")
+	}
+	if err := ValidateTopologyCapabilities(topo, BuildCapabilities{BuildID: "mieru-direct", MieruInbound: true, DirectOutbound: true}); err != nil {
+		t.Fatalf("ValidateTopologyCapabilities mieru build: %v", err)
+	}
+}
