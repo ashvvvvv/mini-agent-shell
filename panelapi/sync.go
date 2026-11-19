@@ -8,11 +8,12 @@ import (
 )
 
 type Syncer struct {
-	Panel    Panel
-	Snapshot func() map[string]map[string][2]int64
-	Commit   func(map[string]map[string][2]int64)
-	Users    func([]User) error
-	Every    time.Duration
+	Panel          Panel
+	BeforeSnapshot func(context.Context) error
+	Snapshot       func() map[string]map[string][2]int64
+	Commit         func(map[string]map[string][2]int64)
+	Users          func([]User) error
+	Every          time.Duration
 
 	// flushMu serializes flushes: the periodic loop and the shutdown-time
 	// FinalFlush share it so at most one push per delta is in flight.
@@ -79,6 +80,11 @@ func (s *Syncer) flush(ctx context.Context) {
 	defer s.flushMu.Unlock()
 	if s.Panel == nil || s.Snapshot == nil || s.Commit == nil {
 		return
+	}
+	if s.BeforeSnapshot != nil {
+		if err := s.BeforeSnapshot(ctx); err != nil {
+			log.Printf("collect external core stats: %v", err)
+		}
 	}
 	delta := s.Snapshot()
 	if len(delta) == 0 {

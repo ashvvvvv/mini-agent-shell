@@ -15,11 +15,14 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"mini-xray-agent/core"
-	"mini-xray-agent/panelapi"
+	_ "mini-agent-shell/adapter/mita"
+	"mini-agent-shell/core"
+	"mini-agent-shell/egress"
+	"mini-agent-shell/panelapi"
 )
 
 func loadLocalUsers(path string) ([]panelapi.User, error) {
@@ -33,10 +36,37 @@ func loadLocalUsers(path string) ([]panelapi.User, error) {
 	return panelapi.ParseUsers(data)
 }
 
+// statsPoller debounces on-demand PollStats calls from /stats queries so rapid
+// local scrapes do not spawn redundant external CLI/API calls.
+type statsPoller struct {
+	mu      sync.Mutex
+	last    time.Time
+	minGap  time.Duration
+	pollFn  func(context.Context) error
+}
+
+func (p *statsPoller) Poll(ctx context.Context) {
+	if p == nil || p.pollFn == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if time.Since(p.last) < p.minGap {
+		return
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := p.pollFn(pollCtx); err != nil {
+		log.Printf("poll external stats: %v", err)
+		return
+	}
+	p.last = time.Now()
+}
+
 // serveStats serves the local stats API with a hand-rolled HTTP/1.1 responder.
 // net/http is deliberately not used to avoid dragging the HTTP/2 server
-// machinery and init allocations into the agent binary.
-func serveStats(ctx context.Context, listen string, h *core.TrafficHook) error {
+// machinery and init allocations into the sidecar binary.
+func serveStats(ctx context.Context, listen string, h *core.TrafficHook, poller *statsPoller) error {
 	var ln net.Listener
 	var err error
 	if strings.HasPrefix(listen, "unix:") {
@@ -75,6 +105,7 @@ func serveStats(ctx context.Context, listen string, h *core.TrafficHook) error {
 			var status, contentType, body string
 			switch {
 			case strings.HasPrefix(request.target, "/stats"):
+				poller.Poll(ctx)
 				reset := strings.Contains(request.target, "reset=1")
 				delta := strings.Contains(request.target, "delta=1")
 				var payload any
@@ -159,34 +190,42 @@ func groupNodeUsers(nodes []panelapi.NodeSpec, usersByNode map[string][]panelapi
 	return out
 }
 
-func printCapabilities() {
+func runCapabilities(args []string) int {
+	fs := flag.NewFlagSet("capabilities", flag.ContinueOnError)
+	coreName := fs.String("core", "mita", "external core adapter name")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	driver, err := core.GetDriver(*coreName)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(activeDriver.Capabilities()); err != nil {
+	if err := enc.Encode(driver.Capabilities()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func runXboardGenerateConfig(args []string) int {
-	defaultMode := "vless"
-	if activeDriver.Name() == "mieru" {
-		defaultMode = "mieru"
-	}
 	fs := flag.NewFlagSet("xboard-generate-config", flag.ContinueOnError)
+	coreName := fs.String("core", "mita", "external core adapter name")
 	var opts core.XboardGenerateOptions
 	fs.StringVar(&opts.PanelURL, "panel-url", "", "Panel API base URL")
 	fs.StringVar(&opts.PanelToken, "panel-token", "", "Panel API node token")
 	fs.StringVar(&opts.PanelNodeID, "panel-node-id", "", "Panel API node id for single-node mode")
 	fs.StringVar(&opts.PanelNodeType, "panel-node-type", "", "deprecated; use --node-mode")
-	fs.StringVar(&opts.NodeMode, "node-mode", defaultMode, "node mode: vless, hy2, both, mieru")
-	fs.StringVar(&opts.VLESSNodeID, "vless-node-id", "", "VLESS Reality node id; default uses --panel-node-id")
+	fs.StringVar(&opts.NodeMode, "node-mode", "", "node mode: mieru, vless, hy2, both (default follows --core)")
+	fs.StringVar(&opts.VLESSNodeID, "vless-node-id", "", "VLESS node id; default uses --panel-node-id")
 	fs.StringVar(&opts.HY2NodeID, "hy2-node-id", "", "HY2 node id; default uses --panel-node-id")
 	fs.StringVar(&opts.MieruNodeID, "mieru-node-id", "", "Mieru node id; default uses --panel-node-id")
 	fs.StringVar(&opts.Out, "out", "config.generated.json", "output core config path")
 	fs.StringVar(&opts.NodeTypeOutPath, "node-type-out", "", "optional file to write selected node mode")
-	fs.StringVar(&opts.CertPath, "cert", "", "HY2 certificate path; default is cert.pem next to --out")
-	fs.StringVar(&opts.KeyPath, "key", "", "HY2 private key path; default is key.pem next to --out")
+	fs.StringVar(&opts.CertPath, "cert", "", "TLS certificate path; default is cert.pem next to --out")
+	fs.StringVar(&opts.KeyPath, "key", "", "TLS private key path; default is key.pem next to --out")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -194,18 +233,23 @@ func runXboardGenerateConfig(args []string) int {
 		fmt.Fprintln(os.Stderr, "missing required --panel-url/--panel-token/--out")
 		return 2
 	}
-	if opts.NodeMode == "" && opts.PanelNodeType != "" {
-		opts.NodeMode = core.NormalizeNodeMode(opts.PanelNodeType)
-	}
-	if opts.NodeMode == "" {
-		opts.NodeMode = defaultMode
-	}
-	mode, err := core.GenerateXboardConfig(context.Background(), activeDriver, opts)
+	driver, err := core.GetDriver(*coreName)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	fmt.Printf("generated %s for node_mode=%s\n", opts.Out, mode)
+	if opts.NodeMode == "" && opts.PanelNodeType != "" {
+		opts.NodeMode = core.NormalizeNodeMode(opts.PanelNodeType)
+	}
+	if opts.NodeMode == "" {
+		opts.NodeMode = core.NormalizeNodeMode(driver.DefaultNodeType())
+	}
+	mode, err := core.GenerateXboardConfig(context.Background(), driver, opts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Printf("generated %s (core=%s, node_mode=%s)\n", opts.Out, driver.Name(), mode)
 	return 0
 }
 
@@ -215,38 +259,43 @@ func main() {
 		case "xboard-generate-config":
 			os.Exit(runXboardGenerateConfig(os.Args[2:]))
 		case "capabilities":
-			printCapabilities()
+			os.Exit(runCapabilities(os.Args[2:]))
+		case "adapters":
+			for _, name := range core.DriverNames() {
+				fmt.Println(name)
+			}
 			return
 		}
 	}
 
-	defaultPanelNodeType := "vless"
-	if activeDriver.Name() == "mieru" {
-		defaultPanelNodeType = "mieru"
-	}
-	config := flag.String("config", "config.json", "core config path")
-	api := flag.String("api", "unix:/tmp/mini-xray-agent.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
+	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita)")
+	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita)")
+	execStart := flag.String("exec-start", "", "optional command to start the external binary if not managed by systemd")
+	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode")
+	inboundTag := flag.String("inbound-tag", "", "optional inbound tag override for traffic stats attribution")
+	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress rate-limiting proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps > 0)")
+	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
 	panelToken := flag.String("panel-token", "", "Panel API node token")
 	panelNodeID := flag.String("panel-node-id", "", "Panel API node id")
-	panelNodeType := flag.String("panel-node-type", defaultPanelNodeType, "Panel API node type")
-	panelHY2NodeID := flag.String("panel-hy2-node-id", "", "Panel API HY2 node id for dual-node installs")
-	panelHY2NodeType := flag.String("panel-hy2-node-type", "hysteria", "Panel API HY2 node type")
+	panelNodeType := flag.String("panel-node-type", "", "Panel API node type; empty uses adapter default")
+	panelHY2NodeID := flag.String("panel-hy2-node-id", "", "Panel API secondary HY2 node id for dual-node installs")
+	panelHY2NodeType := flag.String("panel-hy2-node-type", "hysteria", "Panel API secondary HY2 node type")
 	panelEvery := flag.Duration("panel-every", time.Minute, "Panel API sync interval")
-	topologyPath := flag.String("topology", "", "topology json path; enables multi-node mode with per-node outbounds")
-	topologyCert := flag.String("cert", "", "topology mode: HY2 certificate path; default is cert.pem next to -config")
-	topologyKey := flag.String("key", "", "topology mode: HY2 private key path; default is key.pem next to -config")
-	nodeRateMbps := flag.Int("node-rate-mbps", 0, "shared node rate limit in Mbps; 0 disables")
-	hy2UpMbps := flag.Int("hy2-up-mbps", 0, "Hysteria2 inbound advertised upload bandwidth in Mbps; 0 keeps config value")
-	hy2DownMbps := flag.Int("hy2-down-mbps", 0, "Hysteria2 inbound advertised download bandwidth in Mbps; 0 keeps config value")
-	hy2IgnoreClientBandwidth := flag.Bool("hy2-ignore-client-bandwidth", false, "force Hysteria2 server bandwidth settings instead of client-advertised bandwidth")
-	hy2BrutalDebug := flag.Bool("hy2-brutal-debug", false, "enable Hysteria2 Brutal congestion debug logging")
+	topologyPath := flag.String("topology", "", "topology json path; enables multi-node mode")
+	topologyCert := flag.String("cert", "", "topology mode: TLS certificate path")
+	topologyKey := flag.String("key", "", "topology mode: TLS private key path")
+	nodeRateMbps := flag.Int("node-rate-mbps", 0, "shared node rate limit in Mbps enforced via local SOCKS5 egress proxy; 0 disables")
+	hy2UpMbps := flag.Int("hy2-up-mbps", 0, "optional Hysteria2 upload bandwidth override in Mbps")
+	hy2DownMbps := flag.Int("hy2-down-mbps", 0, "optional Hysteria2 download bandwidth override in Mbps")
+	hy2IgnoreClientBandwidth := flag.Bool("hy2-ignore-client-bandwidth", false, "force Hysteria2 server bandwidth")
+	hy2BrutalDebug := flag.Bool("hy2-brutal-debug", false, "enable Hysteria2 Brutal debug logging")
 	debugRuntimeLog := flag.String("debug-runtime-log", "", "optional CSV path for runtime/cgroup diagnostics")
 	debugRuntimeEvery := flag.Duration("debug-runtime-every", time.Second, "runtime diagnostics sampling interval")
-	scavengeEvery := flag.Duration("scavenge-every", 0, "periodically force GC and return free heap pages to the OS; trades CPU for lower RSS; 0 disables")
-	memLimitMB := flag.Int("mem-limit-mb", 64, "Go runtime soft memory limit (GOMEMLIMIT) in MiB to cap heap/RSS growth; 0 disables")
-	gcPercent := flag.Int("gc-percent", 50, "Go GC target percentage (GOGC); lower values reduce peak heap memory; 0 keeps Go default")
+	scavengeEvery := flag.Duration("scavenge-every", 0, "periodically return free heap pages to the OS; 0 disables")
+	memLimitMB := flag.Int("mem-limit-mb", 32, "Go runtime soft memory limit (GOMEMLIMIT) in MiB; 0 disables")
+	gcPercent := flag.Int("gc-percent", 50, "Go GC target percentage (GOGC); 0 keeps Go default")
 	flag.Parse()
 
 	runtime.GOMAXPROCS(1)
@@ -255,6 +304,16 @@ func main() {
 	}
 	if *memLimitMB > 0 && os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(int64(*memLimitMB) << 20)
+	}
+
+	driver, err := core.GetDriver(*coreName)
+	if err != nil {
+		log.Fatal(err)
+	}
+	caps := driver.Capabilities()
+	resolvedNodeType := strings.TrimSpace(*panelNodeType)
+	if resolvedNodeType == "" {
+		resolvedNodeType = driver.DefaultNodeType()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -277,9 +336,9 @@ func main() {
 		}()
 	}
 
-	caps := activeDriver.Capabilities()
 	var topology panelapi.Topology
 	var topologyNodes []panelapi.NodeSpec
+	configPath := *config
 	if *topologyPath != "" {
 		loaded, err := panelapi.LoadTopology(*topologyPath)
 		if err != nil {
@@ -293,39 +352,79 @@ func main() {
 		if *panelURL == "" || *panelToken == "" {
 			log.Fatal("-topology requires -panel-url and -panel-token")
 		}
-		if err := core.GenerateTopologyConfig(ctx, activeDriver, *panelURL, *panelToken, topology, *config, *topologyCert, *topologyKey); err != nil {
+		if configPath == "" {
+			configPath = "config.generated.json"
+		}
+		if err := core.GenerateTopologyConfig(ctx, driver, *panelURL, *panelToken, topology, configPath, *topologyCert, *topologyKey); err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("topology mode (%s): %d node(s), config generated at %s", activeDriver.Name(), len(topologyNodes), *config)
-	}
-
-	hy2TuningEnabled := *hy2UpMbps > 0 || *hy2DownMbps > 0 || *hy2IgnoreClientBandwidth || *hy2BrutalDebug
-	tuning := core.HY2Tuning{
-		Enabled:               hy2TuningEnabled,
-		UpMbps:                *hy2UpMbps,
-		DownMbps:              *hy2DownMbps,
-		IgnoreClientBandwidth: *hy2IgnoreClientBandwidth,
-		BrutalDebug:           *hy2BrutalDebug,
+		log.Printf("topology mode (%s): %d node(s), config generated at %s", driver.Name(), len(topologyNodes), configPath)
 	}
 
 	userManager := core.NewUserManagerWithOptions(*nodeRateMbps, caps.UserRateLimit)
 	h := core.NewTrafficHook(userManager)
-	engine, err := activeDriver.NewEngineFromFile(*config, tuning, h)
+
+	// Start pure-stdlib local SOCKS5 egress rate-limiting proxy when node rate
+	// limiting or -egress-listen is requested.
+	var egressSrv *egress.Server
+	var egressEndpoint *core.EgressEndpoint
+	if *nodeRateMbps > 0 || strings.TrimSpace(*egressListen) != "" {
+		listen := strings.TrimSpace(*egressListen)
+		if listen == "" {
+			listen = "127.0.0.1:0"
+		}
+		egressSrv, err = egress.StartServer(egress.Options{
+			ListenAddr:     listen,
+			RequireAuth:    true,
+			InboundTag:     *inboundTag,
+			AccountTraffic: false, // per-UUID bytes come directly from the core adapter's PollStats
+		}, h)
+		if err != nil {
+			log.Fatal(err)
+		}
+		egressEndpoint = egressSrv.Endpoint()
+		log.Printf("local egress rate-limiting socks5 proxy listening on %s (node_rate_mbps=%d)", egressSrv.Addr(), *nodeRateMbps)
+	}
+
+	hy2TuningEnabled := *hy2UpMbps > 0 || *hy2DownMbps > 0 || *hy2IgnoreClientBandwidth || *hy2BrutalDebug
+	engine, err := driver.NewEngine(core.AttachOptions{
+		ConfigPath:  configPath,
+		BinaryPath:  *coreBin,
+		ExecStart:   *execStart,
+		InboundTag:  *inboundTag,
+		EgressProxy: egressEndpoint,
+		HY2Tuning: core.HY2Tuning{
+			Enabled:               hy2TuningEnabled,
+			UpMbps:                *hy2UpMbps,
+			DownMbps:              *hy2DownMbps,
+			IgnoreClientBandwidth: *hy2IgnoreClientBandwidth,
+			BrutalDebug:           *hy2BrutalDebug,
+		},
+	}, h)
 	if err != nil {
+		if egressSrv != nil {
+			_ = egressSrv.Close()
+		}
 		log.Fatal(err)
 	}
 
+	if err := engine.Start(); err != nil {
+		if egressSrv != nil {
+			_ = egressSrv.Close()
+		}
+		log.Fatal(err)
+	}
+	log.Printf("attached to external core=%s inbounds=%v", driver.Name(), engine.InboundTags())
+
 	if *api != "" {
+		poller := &statsPoller{minGap: time.Second, pollFn: engine.PollStats}
 		go func() {
-			if err := serveStats(ctx, *api, h); err != nil && ctx.Err() == nil {
+			if err := serveStats(ctx, *api, h, poller); err != nil && ctx.Err() == nil {
 				log.Println(err)
 			}
 		}()
 	}
 
-	if err := engine.Start(); err != nil {
-		log.Fatal(err)
-	}
 	if *users != "" {
 		localUsers, err := loadLocalUsers(*users)
 		if err != nil {
@@ -335,8 +434,6 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	// Reclaim one-time config parsing, protobuf construction, and cert generation
-	// heap allocations immediately after engine startup so baseline RSS stays low.
 	debug.FreeOSMemory()
 
 	var panel panelapi.Panel
@@ -345,7 +442,7 @@ func main() {
 			return userManager.ApplyEngineByInbound(engine, groupNodeUsers(topologyNodes, byNode))
 		})
 	} else if *panelURL != "" {
-		primary := panelapi.NewClient(*panelURL, *panelToken, *panelNodeID, *panelNodeType)
+		primary := panelapi.NewClient(*panelURL, *panelToken, *panelNodeID, resolvedNodeType)
 		if *panelHY2NodeID != "" {
 			panel = panelapi.MultiPanel{Panels: []panelapi.Panel{
 				primary,
@@ -357,15 +454,17 @@ func main() {
 	} else if *users != "" {
 		panel = panelapi.LocalUsers{Path: *users}
 	}
+
 	var syncer *panelapi.Syncer
 	var syncerDone <-chan struct{}
 	if panel != nil {
 		syncer = &panelapi.Syncer{
-			Panel:    panel,
-			Snapshot: h.SnapshotDelta,
-			Commit:   h.CommitSnapshot,
-			Users:    newPanelUsersCallback(*topologyPath != "", userManager, h, engine),
-			Every:    *panelEvery,
+			Panel:          panel,
+			BeforeSnapshot: engine.PollStats,
+			Snapshot:       h.SnapshotDelta,
+			Commit:         h.CommitSnapshot,
+			Users:          newPanelUsersCallback(*topologyPath != "", userManager, h, engine),
+			Every:          *panelEvery,
 		}
 		syncerDone = syncer.Start(ctx)
 	}
@@ -376,6 +475,9 @@ func main() {
 	}
 	if err := engine.Close(); err != nil {
 		log.Println(err)
+	}
+	if egressSrv != nil {
+		_ = egressSrv.Close()
 	}
 	if syncer != nil {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

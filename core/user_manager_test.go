@@ -3,7 +3,7 @@ package core
 import (
 	"testing"
 
-	"mini-xray-agent/panelapi"
+	"mini-agent-shell/panelapi"
 )
 
 func TestUserChangesIgnoresSpeedLimitOnlyChange(t *testing.T) {

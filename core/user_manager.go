@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"sync"
 
-	"mini-xray-agent/counter"
-	"mini-xray-agent/panelapi"
+	"mini-agent-shell/counter"
+	"mini-agent-shell/panelapi"
 )
 
 // limiterPair holds separate read (rx) and write (tx) rate limiters so that

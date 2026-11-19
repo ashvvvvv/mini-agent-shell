@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"mini-xray-agent/panelapi"
+	"mini-agent-shell/panelapi"
 )
 
 func firstNonEmpty(vals ...string) string {

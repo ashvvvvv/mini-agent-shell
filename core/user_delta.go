@@ -1,6 +1,6 @@
 package core
 
-import "mini-xray-agent/panelapi"
+import "mini-agent-shell/panelapi"
 
 // UserChanges returns authentication changes only. Speed-limit updates do not
 // require removing users from live inbounds and therefore must not disconnect

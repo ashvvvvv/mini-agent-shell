@@ -1,33 +1,55 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"strings"
 	"sync"
 
-	"mini-xray-agent/counter"
-	"mini-xray-agent/panelapi"
+	"mini-agent-shell/counter"
+	"mini-agent-shell/panelapi"
 )
 
-// Engine is the decoupled proxy core instance contract used by the outer shell.
-// Any proxy core (Xray-core, sing-box, mihomo, etc.) only needs to implement
-// these 4 methods to plug into the shell's lifecycle and live user hot-reload.
+// EgressEndpoint describes the local SOCKS5 rate-limiting proxy managed by the
+// shell so an external official binary can route outbound traffic through it.
+type EgressEndpoint struct {
+	Host     string
+	Port     int
+	Username string
+	Password string
+}
+
+// AttachOptions configures how a sidecar Driver attaches to (or optionally
+// launches) an existing official proxy core binary on the host.
+type AttachOptions struct {
+	ConfigPath  string          // Optional base core config path; empty = inspect live running core in attach mode
+	BinaryPath  string          // Path to host official binary (e.g. "mita", "/usr/bin/mita", "xray")
+	ExecStart   string          // Optional startup command if the core is not managed externally by systemd
+	InboundTag  string          // Optional logical inbound tag for traffic attribution (default core-specific)
+	EgressProxy *EgressEndpoint // Optional local SOCKS5 rate-limiting proxy managed by the shell
+	HY2Tuning   HY2Tuning       // Optional Hysteria2 bandwidth overrides for hysteria adapters
+}
+
+// Engine is the runtime sidecar controller contract wrapping an existing
+// official proxy binary (mita, xray, hysteria, sing-box, etc.).
 type Engine interface {
 	Start() error
 	Close() error
 	InboundTags() []string
 	ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error
+	PollStats(ctx context.Context) error
 }
 
-// Driver is the pluggable core factory contract. Switching the underlying proxy
-// core (e.g. from Xray to sing-box or another engine) requires zero changes to
-// the outer shell—only providing a Driver implementation.
+// Driver is the pluggable external-core adapter factory. Adding support for
+// another host binary (xray, hysteria, sing-box, etc.) only requires registering
+// a pure-stdlib Driver implementation via RegisterDriver.
 type Driver interface {
 	Name() string
+	DefaultNodeType() string
 	Capabilities() BuildCapabilities
 	MarshalConfig(ir ConfigIR) ([]byte, error)
-	NewEngineFromFile(path string, tuning HY2Tuning, hook *TrafficHook) (Engine, error)
+	NewEngine(opts AttachOptions, hook *TrafficHook) (Engine, error)
 }
 
 // XboardGenerateOptions holds core-agnostic parameters for generating a core
@@ -53,7 +75,7 @@ func NormalizeNodeMode(v string) string {
 		return "vless"
 	case "hy2", "hysteria", "hysteria2":
 		return "hy2"
-	case "mieru":
+	case "mieru", "mita":
 		return "mieru"
 	case "both", "dual", "all":
 		return "both"
@@ -71,10 +93,11 @@ type HY2Tuning struct {
 	BrutalDebug           bool
 }
 
-// BuildCapabilities describes the compiled-in protocol and feature set.
+// BuildCapabilities describes the protocol and feature set supported by an adapter.
 type BuildCapabilities struct {
 	BuildID             string `json:"build_id"`
 	CoreType            string `json:"core_type"`
+	Mode                string `json:"mode"`
 	VLESSInbound        bool   `json:"vless_inbound"`
 	Hysteria2Inbound    bool   `json:"hysteria2_inbound"`
 	MieruInbound        bool   `json:"mieru_inbound"`
@@ -88,20 +111,20 @@ func ValidateTopologyCapabilities(topology panelapi.Topology, caps BuildCapabili
 		switch node.PanelNodeType() {
 		case "vless":
 			if !caps.VLESSInbound {
-				return fmt.Errorf("build %q does not include vless inbound", caps.BuildID)
+				return fmt.Errorf("adapter %q does not support vless inbound", caps.BuildID)
 			}
 		case "hysteria":
 			if !caps.Hysteria2Inbound {
-				return fmt.Errorf("build %q does not include hysteria2 inbound", caps.BuildID)
+				return fmt.Errorf("adapter %q does not support hysteria2 inbound", caps.BuildID)
 			}
 		case "mieru":
 			if !caps.MieruInbound {
-				return fmt.Errorf("build %q does not include mieru inbound", caps.BuildID)
+				return fmt.Errorf("adapter %q does not support mieru inbound", caps.BuildID)
 			}
 		}
 		if strings.EqualFold(node.Outbound.Type, "shadowsocks") || strings.EqualFold(node.Outbound.Type, "ss") {
 			if !caps.ShadowsocksOutbound {
-				return fmt.Errorf("build %q does not include shadowsocks outbound", caps.BuildID)
+				return fmt.Errorf("adapter %q does not support shadowsocks outbound", caps.BuildID)
 			}
 		}
 	}
@@ -109,10 +132,8 @@ func ValidateTopologyCapabilities(topology panelapi.Topology, caps BuildCapabili
 }
 
 // TrafficHook manages per-inbound traffic counters and bridges user resolution
-// and directional token-bucket rate limiters between the shell and any Engine.
-// It supports both:
-//   - net.Conn wrapping via WrapConn (for net.Conn-based cores like sing-box)
-//   - direct Storage + DirectionalLimiters access (for buffer/Link-based cores like Xray)
+// and directional token-bucket rate limiters between the shell, external core
+// stats collectors (PollStats), and the local SOCKS5 egress proxy (WrapConn).
 type TrafficHook struct {
 	byInbound sync.Map
 	users     *UserManager
@@ -158,14 +179,26 @@ func (h *TrafficHook) DirectionalLimiters(user string) (nodeRead, nodeWrite, use
 }
 
 // WrapConn wraps a standard net.Conn with per-inbound atomic traffic counting
-// and dual-layer directional token-bucket rate limiting. Cores that expose
-// routed net.Conn hooks (such as sing-box) can call WrapConn directly.
+// and dual-layer directional token-bucket rate limiting.
 func (h *TrafficHook) WrapConn(conn net.Conn, inboundTag, rawUser string) net.Conn {
 	if rawUser == "" || conn == nil {
 		return conn
 	}
 	nodeRead, nodeWrite, userRead, userWrite := h.DirectionalLimiters(rawUser)
 	conn = counter.NewConnCounter(conn, h.Storage(inboundTag, rawUser))
+	conn = counter.NewRateLimitedConn(conn, nodeRead, nodeWrite)
+	conn = counter.NewRateLimitedConn(conn, userRead, userWrite)
+	return conn
+}
+
+// WrapRateLimitOnly wraps a net.Conn with directional token-bucket rate limiters
+// without incrementing TrafficCounter (used when per-user bytes are already
+// accounted accurately via the external core's control-plane stats API).
+func (h *TrafficHook) WrapRateLimitOnly(conn net.Conn, rawUser string) net.Conn {
+	if conn == nil {
+		return conn
+	}
+	nodeRead, nodeWrite, userRead, userWrite := h.DirectionalLimiters(rawUser)
 	conn = counter.NewRateLimitedConn(conn, nodeRead, nodeWrite)
 	conn = counter.NewRateLimitedConn(conn, userRead, userWrite)
 	return conn

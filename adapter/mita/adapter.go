@@ -1,0 +1,340 @@
+package mita
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"mini-agent-shell/core"
+	"mini-agent-shell/panelapi"
+)
+
+func init() {
+	core.RegisterDriver(NewDriver(), "mieru")
+}
+
+// Driver implements core.Driver for attaching to an already-installed official
+// `mita` (Mieru server) binary on the host.
+type Driver struct {
+	runner Runner
+}
+
+var _ core.Driver = Driver{}
+
+func NewDriver() Driver {
+	return Driver{runner: execRunner{}}
+}
+
+func (Driver) Name() string {
+	return "mita"
+}
+
+func (Driver) DefaultNodeType() string {
+	return "mieru"
+}
+
+func (Driver) Capabilities() core.BuildCapabilities {
+	return core.BuildCapabilities{
+		BuildID:        "sidecar-mita",
+		CoreType:       "mita",
+		Mode:           "sidecar",
+		MieruInbound:   true,
+		DirectOutbound: true,
+		UserRateLimit:  true,
+	}
+}
+
+func (Driver) MarshalConfig(ir core.ConfigIR) ([]byte, error) {
+	return MarshalConfigIR(ir)
+}
+
+func (d Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core.Engine, error) {
+	r := d.runner
+	if r == nil {
+		r = execRunner{}
+	}
+	return NewEngineWithRunner(opts, hook, r)
+}
+
+// Engine attaches to an official host `mita` daemon via its CLI control plane
+// (`mita status`, `mita describe config`, `mita replace config`, `mita reload`,
+// `mita get metrics`) and optionally routes egress through the shell's local
+// SOCKS5 rate-limiting proxy.
+type Engine struct {
+	opts       core.AttachOptions
+	bin        string
+	inboundTag string
+	hook       *core.TrafficHook
+	runner     Runner
+	tracker    *MetricsTracker
+
+	mu                sync.Mutex
+	baseConfig        map[string]any
+	synced            bool
+	proxyRunning      bool
+	needEgressRestart bool
+	managedCmd        *exec.Cmd
+}
+
+var _ core.Engine = (*Engine)(nil)
+
+func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner Runner) (*Engine, error) {
+	if runner == nil {
+		runner = execRunner{}
+	}
+	bin := strings.TrimSpace(opts.BinaryPath)
+	if bin == "" {
+		bin = "mita"
+	}
+	tag := strings.TrimSpace(opts.InboundTag)
+	if tag == "" {
+		tag = "mieru-in"
+	}
+	return &Engine{
+		opts:       opts,
+		bin:        bin,
+		inboundTag: tag,
+		hook:       hook,
+		runner:     runner,
+		tracker:    NewMetricsTracker(),
+	}, nil
+}
+
+func (e *Engine) Start() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	ctx := context.Background()
+
+	// 1. Verify host mita daemon is reachable; optionally run ExecStart if configured.
+	statusOut, statusErr := e.checkStatus(ctx)
+	if statusErr != nil && strings.TrimSpace(e.opts.ExecStart) != "" {
+		if err := e.launchExecStart(); err != nil {
+			return fmt.Errorf("launch mita via -exec-start: %w", err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			statusOut, statusErr = e.checkStatus(ctx)
+			if statusErr == nil {
+				break
+			}
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	if statusErr != nil {
+		return fmt.Errorf("attach to mita daemon (%s status): %w", e.bin, statusErr)
+	}
+	e.proxyRunning = isMitaProxyRunning(statusOut)
+
+	// 2. Load base config from -config file, OR adopt the running mita's live
+	//    config via `mita describe config` (pure Attach Mode).
+	var baseCfg map[string]any
+	if e.opts.ConfigPath != "" {
+		if data, err := os.ReadFile(e.opts.ConfigPath); err == nil {
+			cfg, err := parseConfigObject(data)
+			if err != nil {
+				return fmt.Errorf("parse base config %q: %w", e.opts.ConfigPath, err)
+			}
+			baseCfg = cfg
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("read base config %q: %w", e.opts.ConfigPath, err)
+		}
+	}
+	if baseCfg == nil {
+		rawCfg, _, err := e.runner.Run(ctx, e.bin, "describe", "config")
+		if err != nil {
+			return fmt.Errorf("attach mode requires either -config or an existing mita config (`%s describe config` failed): %w", e.bin, err)
+		}
+		cfg, err := parseConfigObject(rawCfg)
+		if err != nil {
+			return fmt.Errorf("parse live mita config: %w", err)
+		}
+		baseCfg = cfg
+	}
+
+	// 3. Inject optional local SOCKS5 egress rate-limiting proxy.
+	if e.opts.EgressProxy != nil {
+		if injectEgressProxy(baseCfg, e.opts.EgressProxy) && e.proxyRunning {
+			// Official mita's `mita reload` updates users/listeners but not egress;
+			// schedule a one-time stop+start on the first config sync.
+			e.needEgressRestart = true
+		}
+	}
+	e.baseConfig = baseCfg
+
+	// 4. Seed baseline metrics on attach so historical lifetime bytes in mita
+	//    from before mini-agent-shell attached are not double-billed.
+	if rawMetrics, _, err := e.runner.Run(ctx, e.bin, "get", "metrics"); err == nil {
+		if initial, err := ParseMetricsJSON(rawMetrics); err == nil {
+			e.tracker.Seed(initial)
+		}
+	}
+
+	return nil
+}
+
+func (e *Engine) Close() error {
+	e.mu.Lock()
+	cmd := e.managedCmd
+	e.managedCmd = nil
+	e.mu.Unlock()
+
+	// In Attach Mode (managedCmd == nil), leave the host systemd mita daemon untouched!
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	}
+	return nil
+}
+
+func (e *Engine) InboundTags() []string {
+	return []string{e.inboundTag}
+}
+
+func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
+	next := usersByInbound[e.inboundTag]
+	old := oldByInbound[e.inboundTag]
+	if old == nil {
+		old = map[int]panelapi.User{}
+	}
+	removed, added := core.UserChanges(old, next)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.synced && len(removed) == 0 && len(added) == 0 && !e.needEgressRestart {
+		return nil
+	}
+	if e.baseConfig == nil {
+		return fmt.Errorf("mita adapter not started")
+	}
+
+	cfg, err := cloneConfigMap(e.baseConfig)
+	if err != nil {
+		return fmt.Errorf("clone base mita config: %w", err)
+	}
+	mitaUsers, err := buildMitaUsers(next)
+	if err != nil {
+		return err
+	}
+	cfg["users"] = mitaUsers
+
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal mita config: %w", err)
+	}
+
+	tmpPath, err := writeTempConfig(data)
+	if err != nil {
+		return fmt.Errorf("write temporary mita config: %w", err)
+	}
+	defer os.Remove(tmpPath)
+
+	ctx := context.Background()
+	if _, _, err := e.runner.Run(ctx, e.bin, "replace", "config", tmpPath); err != nil {
+		return fmt.Errorf("apply mita config: %w", err)
+	}
+
+	if e.needEgressRestart {
+		_, _, _ = e.runner.Run(ctx, e.bin, "stop")
+		if _, _, err := e.runner.Run(ctx, e.bin, "start"); err != nil {
+			return fmt.Errorf("restart mita proxy for egress change: %w", err)
+		}
+		e.needEgressRestart = false
+		e.proxyRunning = true
+	} else if e.proxyRunning {
+		if _, _, err := e.runner.Run(ctx, e.bin, "reload"); err != nil {
+			// If mita was stopped externally, try starting it cleanly.
+			if _, _, startErr := e.runner.Run(ctx, e.bin, "start"); startErr != nil {
+				return fmt.Errorf("reload mita (%v) and fallback start (%v) failed", err, startErr)
+			}
+		}
+	} else {
+		if _, _, err := e.runner.Run(ctx, e.bin, "start"); err != nil {
+			// If already running, reload instead.
+			if _, _, reloadErr := e.runner.Run(ctx, e.bin, "reload"); reloadErr != nil {
+				return fmt.Errorf("start mita (%v) and fallback reload (%v) failed", err, reloadErr)
+			}
+		}
+		e.proxyRunning = true
+	}
+
+	e.synced = true
+	return nil
+}
+
+// PollStats pulls per-user cumulative counters via `mita get metrics` and adds
+// monotonic deltas into TrafficHook for Xboard reporting and /stats queries.
+func (e *Engine) PollStats(ctx context.Context) error {
+	raw, _, err := e.runner.Run(ctx, e.bin, "get", "metrics")
+	if err != nil {
+		return err
+	}
+	parsed, err := ParseMetricsJSON(raw)
+	if err != nil {
+		return err
+	}
+	e.tracker.Apply(parsed, e.hook, e.inboundTag)
+	return nil
+}
+
+func (e *Engine) checkStatus(ctx context.Context) (string, error) {
+	stdout, stderr, err := e.runner.Run(ctx, e.bin, "status")
+	if err != nil {
+		return "", err
+	}
+	return string(stdout) + "\n" + string(stderr), nil
+}
+
+func isMitaProxyRunning(statusOutput string) bool {
+	lower := strings.ToLower(statusOutput)
+	if strings.Contains(lower, "not running") || strings.Contains(lower, "idle") || strings.Contains(lower, "stopped") {
+		return false
+	}
+	return strings.Contains(lower, "running")
+}
+
+func (e *Engine) launchExecStart() error {
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("cmd", "/C", e.opts.ExecStart)
+	} else {
+		cmd = exec.Command("sh", "-c", e.opts.ExecStart)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	e.managedCmd = cmd
+	log.Printf("started managed external core via -exec-start (pid %d)", cmd.Process.Pid)
+	return nil
+}
+
+func writeTempConfig(data []byte) (string, error) {
+	f, err := os.CreateTemp("", "mini-agent-shell-mita-*.json")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}

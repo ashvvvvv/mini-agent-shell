@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"mini-xray-agent/panelapi"
+	"mini-agent-shell/panelapi"
 )
 
 func TestBuildSingleNodeIR_VLESSRealityAndMLKEM(t *testing.T) {

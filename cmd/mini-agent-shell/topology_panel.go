@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"mini-xray-agent/panelapi"
+	"mini-agent-shell/panelapi"
 )
 
 type topologyPanel struct {
