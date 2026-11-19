@@ -54,6 +54,7 @@ func (Driver) Capabilities() core.BuildCapabilities {
 		Mode:                "sidecar",
 		VLESSInbound:        true,
 		Hysteria2Inbound:    true,
+		AnyTLSInbound:       true,
 		ShadowsocksOutbound: true,
 		DirectOutbound:      true,
 		UserRateLimit:       true,

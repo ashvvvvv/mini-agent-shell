@@ -510,3 +510,78 @@ func TestSingboxCheckFailurePreservesLiveConfigFile(t *testing.T) {
 		t.Fatalf("live config file was modified despite check failure!")
 	}
 }
+
+func TestSingboxMarshalAndSyncAnyTLSWithPaddingScheme(t *testing.T) {
+	dir := t.TempDir()
+	outPath := filepath.Join(dir, "anytls.json")
+	cfg := panelapi.NodeConfig{
+		Protocol:      "anytls",
+		ListenIP:      "0.0.0.0",
+		ServerPort:    8443,
+		ServerName:    "anytls.example.com",
+		PaddingScheme: "stop=8\n0=30-30\n1=100-400",
+	}
+	ir, err := core.BuildSingleNodeIR(cfg, core.XboardGenerateOptions{Out: outPath})
+	if err != nil {
+		t.Fatalf("BuildSingleNodeIR anytls: %v", err)
+	}
+	raw, err := NewDriver().MarshalConfig(ir)
+	if err != nil {
+		t.Fatalf("MarshalConfig anytls: %v", err)
+	}
+	if err := os.WriteFile(outPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		t.Fatal(err)
+	}
+	inb0 := root["inbounds"].([]any)[0].(map[string]any)
+	if inb0["type"] != "anytls" || inb0["tag"] != "anytls-in" {
+		t.Fatalf("unexpected anytls inbound: %#v", inb0)
+	}
+	ps := inb0["padding_scheme"].([]any)
+	if len(ps) != 3 || ps[0] != "stop=8" {
+		t.Fatalf("unexpected padding_scheme in sing-box json: %#v", ps)
+	}
+
+	// Verify Attach + per-user auth_user passthrough works end-to-end on AnyTLS.
+	runner := &fakeSingboxRunner{}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		ConfigPath: outPath,
+		BinaryPath: "sing-box",
+		EgressProxy: &core.EgressEndpoint{
+			Host:            "127.0.0.1",
+			Port:            10809,
+			Username:        "sh_u",
+			Password:        "sh_secret",
+			UserPassthrough: true,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start anytls: %v", err)
+	}
+	defer engine.Close()
+
+	u := panelapi.User{ID: 401, UUID: "anytls-uuid-401", SpeedLimit: 100}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u}); err != nil {
+		t.Fatalf("ApplyEngine anytls: %v", err)
+	}
+	diskBytes, _ := os.ReadFile(outPath)
+	var disk map[string]any
+	_ = json.Unmarshal(diskBytes, &disk)
+	u0 := disk["inbounds"].([]any)[0].(map[string]any)["users"].([]any)[0].(map[string]any)
+	if u0["name"] != "anytls-uuid-401" || u0["password"] != "anytls-uuid-401" {
+		t.Fatalf("unexpected anytls user entry: %#v", u0)
+	}
+	rules := disk["route"].(map[string]any)["rules"].([]any)
+	if len(rules) != 1 || rules[0].(map[string]any)["auth_user"].([]any)[0] != "anytls-uuid-401" {
+		t.Fatalf("expected auth_user route rule for anytls user, got %#v", rules)
+	}
+}

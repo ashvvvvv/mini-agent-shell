@@ -31,6 +31,9 @@ type InboundIR struct {
 	ObfsType              string `json:"obfs_type,omitempty"`
 	ObfsPassword          string `json:"obfs_password,omitempty"`
 
+	// AnyTLS fields
+	PaddingScheme []string `json:"padding_scheme,omitempty"`
+
 	// Mieru fields
 	Mieru *MieruIR `json:"mieru,omitempty"`
 }

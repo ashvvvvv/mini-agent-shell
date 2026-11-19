@@ -248,3 +248,46 @@ func TestBuildSingleNodeAndTopologyIR_Mieru(t *testing.T) {
 		t.Fatalf("ValidateTopologyCapabilities mieru build: %v", err)
 	}
 }
+
+func TestBuildSingleNodeAndTopologyIR_AnyTLS(t *testing.T) {
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "anytls.json")
+	cfg := panelapi.NodeConfig{
+		Protocol:      "anytls",
+		ListenIP:      "::",
+		ServerPort:    8443,
+		ServerName:    "anytls.example.com",
+		PaddingScheme: []any{"stop=8", "0=30-30", "1=100-400"},
+	}
+	ir, err := BuildSingleNodeIR(cfg, XboardGenerateOptions{Out: outPath})
+	if err != nil {
+		t.Fatalf("BuildSingleNodeIR anytls: %v", err)
+	}
+	in := ir.Inbounds[0]
+	if in.Protocol != "anytls" || in.Tag != "anytls-in" || in.Port != 8443 {
+		t.Fatalf("unexpected anytls inbound: %+v", in)
+	}
+	if len(in.PaddingScheme) != 3 || in.PaddingScheme[0] != "stop=8" {
+		t.Fatalf("unexpected padding_scheme: %v", in.PaddingScheme)
+	}
+	if in.TLS == nil || in.TLS.ServerName != "anytls.example.com" {
+		t.Fatalf("expected TLS cert for anytls, got %+v", in.TLS)
+	}
+	if _, err := tls.LoadX509KeyPair(in.TLS.CertPath, in.TLS.KeyPath); err != nil {
+		t.Fatalf("LoadX509KeyPair(anytls): %v", err)
+	}
+
+	// Topology capability check
+	aNode := panelapi.NodeSpec{
+		NodeID:   "41",
+		NodeType: "anytls",
+		Outbound: panelapi.OutboundSpec{Type: "direct"},
+	}
+	topo := panelapi.Topology{Nodes: []panelapi.NodeSpec{aNode}}
+	if err := ValidateTopologyCapabilities(topo, BuildCapabilities{BuildID: "vless-only", VLESSInbound: true}); err == nil {
+		t.Fatal("expected ValidateTopologyCapabilities to reject anytls on vless-only build")
+	}
+	if err := ValidateTopologyCapabilities(topo, BuildCapabilities{BuildID: "singbox", AnyTLSInbound: true, DirectOutbound: true}); err != nil {
+		t.Fatalf("ValidateTopologyCapabilities anytls: %v", err)
+	}
+}

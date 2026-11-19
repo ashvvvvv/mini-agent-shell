@@ -137,35 +137,29 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 			"users":       []any{},
 		}
 		if in.Reality != nil {
-			serverName := in.Reality.ServerName
-			if serverName == "" && len(in.Reality.ServerNames) > 0 {
-				serverName = in.Reality.ServerNames[0]
-			}
-			handshakeHost := in.Reality.HandshakeHost
-			if handshakeHost == "" {
-				handshakeHost = serverName
-			}
-			handshakePort := in.Reality.HandshakePort
-			if handshakePort <= 0 {
-				handshakePort = 443
-			}
-			shortIDs := in.Reality.ShortIDs
-			if len(shortIDs) == 0 {
-				shortIDs = []string{""}
-			}
-			obj["tls"] = map[string]any{
-				"enabled":     true,
-				"server_name": serverName,
-				"reality": map[string]any{
-					"enabled": true,
-					"handshake": map[string]any{
-						"server":      handshakeHost,
-						"server_port": handshakePort,
-					},
-					"private_key": in.Reality.PrivateKey,
-					"short_id":    shortIDs,
-				},
-			}
+			obj["tls"] = marshalRealityTLSIR(in.Reality)
+		} else if in.TLS != nil {
+			obj["tls"] = marshalTLSIR(in.TLS)
+		}
+		return obj, nil
+
+	case "anytls":
+		tag := strings.TrimSpace(in.Tag)
+		if tag == "" {
+			tag = "anytls-in"
+		}
+		obj := map[string]any{
+			"type":        "anytls",
+			"tag":         tag,
+			"listen":      listen,
+			"listen_port": in.Port,
+			"users":       []any{},
+		}
+		if len(in.PaddingScheme) > 0 {
+			obj["padding_scheme"] = in.PaddingScheme
+		}
+		if in.Reality != nil {
+			obj["tls"] = marshalRealityTLSIR(in.Reality)
 		} else if in.TLS != nil {
 			obj["tls"] = marshalTLSIR(in.TLS)
 		}
@@ -205,6 +199,38 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 
 	default:
 		return nil, fmt.Errorf("sing-box adapter MarshalConfig does not support inbound protocol %q", in.Protocol)
+	}
+}
+
+func marshalRealityTLSIR(r *core.RealityIR) map[string]any {
+	serverName := r.ServerName
+	if serverName == "" && len(r.ServerNames) > 0 {
+		serverName = r.ServerNames[0]
+	}
+	handshakeHost := r.HandshakeHost
+	if handshakeHost == "" {
+		handshakeHost = serverName
+	}
+	handshakePort := r.HandshakePort
+	if handshakePort <= 0 {
+		handshakePort = 443
+	}
+	shortIDs := r.ShortIDs
+	if len(shortIDs) == 0 {
+		shortIDs = []string{""}
+	}
+	return map[string]any{
+		"enabled":     true,
+		"server_name": serverName,
+		"reality": map[string]any{
+			"enabled": true,
+			"handshake": map[string]any{
+				"server":      handshakeHost,
+				"server_port": handshakePort,
+			},
+			"private_key": r.PrivateKey,
+			"short_id":    shortIDs,
+		},
 	}
 }
 

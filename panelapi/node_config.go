@@ -96,8 +96,88 @@ type NodeConfig struct {
 	MTU                   int                `json:"mtu,omitempty"`
 	Multiplexing          string             `json:"multiplexing,omitempty"`
 	TrafficPattern        string             `json:"traffic_pattern,omitempty"`
+	PaddingScheme         any                `json:"padding_scheme,omitempty"`
 	ProtocolSettings      map[string]any     `json:"protocol_settings,omitempty"`
 	BaseConfig            BaseConfig         `json:"base_config,omitempty"`
+}
+
+// AnyTLSSettings holds normalized AnyTLS node settings extracted from top-level
+// UniProxy fields or nested protocol_settings.
+type AnyTLSSettings struct {
+	ServerName    string
+	PaddingScheme []string
+}
+
+func parsePaddingSchemeValue(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if s = strings.TrimSpace(s); s != "" {
+					out = append(out, s)
+				}
+			}
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+				return parsePaddingSchemeValue(arr)
+			}
+		}
+		lines := strings.Split(trimmed, "\n")
+		out := make([]string, 0, len(lines))
+		for _, l := range lines {
+			if l = strings.TrimSpace(l); l != "" {
+				out = append(out, l)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// EffectiveAnyTLSSettings extracts normalized AnyTLS parameters regardless of
+// whether Xboard returned them at top level or inside protocol_settings.
+func (n NodeConfig) EffectiveAnyTLSSettings() AnyTLSSettings {
+	tlsCfg := n.EffectiveTLSSettings()
+	serverName := strings.TrimSpace(n.ServerName)
+	if serverName == "" {
+		serverName = strings.TrimSpace(tlsCfg.ServerName)
+	}
+	if serverName == "" && n.ProtocolSettings != nil {
+		if s, ok := n.ProtocolSettings["server_name"].(string); ok {
+			serverName = strings.TrimSpace(s)
+		}
+	}
+	scheme := parsePaddingSchemeValue(n.PaddingScheme)
+	if len(scheme) == 0 && n.ProtocolSettings != nil {
+		if raw, ok := n.ProtocolSettings["padding_scheme"]; ok {
+			scheme = parsePaddingSchemeValue(raw)
+		}
+	}
+	return AnyTLSSettings{
+		ServerName:    serverName,
+		PaddingScheme: scheme,
+	}
 }
 
 // MieruSettings holds normalized Mieru node settings extracted from either
@@ -308,7 +388,7 @@ func decodeNodeConfig(raw json.RawMessage) (NodeConfig, error) {
 
 func ProbeNodeConfig(ctx context.Context, baseURL, token, nodeID string) (string, NodeConfig, error) {
 	var lastErr error
-	for _, nodeType := range []string{"vless", "hysteria2", "hysteria", "mieru"} {
+	for _, nodeType := range []string{"vless", "hysteria2", "hysteria", "mieru", "anytls"} {
 		cfg, err := NewClient(baseURL, token, nodeID, nodeType).FetchNodeConfig(ctx)
 		if err == nil {
 			return nodeType, cfg, nil

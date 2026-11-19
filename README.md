@@ -2,7 +2,7 @@
 
 **纯 Go 标准库（零第三方依赖、零 `net/http`）、超低内存的外置节点伴生壳（External Core Sidecar Shell）。**
 
-本项目采用 **`流量 -> 官方入站内核 -> 伴生壳（本地 SOCKS5 出口中枢）-> 直连或链式上游`** 架构，**不内嵌、不捆绑任何代理内核源码**。当宿主机上已经安装了官方代理内核二进制（目前已内置 **`mita` (Mieru)**、**`xray` (Xray-core)** 与 **`singbox` (sing-box)** 三个适配器，后续可扩展 `hysteria` 等）时，安装运行这个 ~6 MB 的单文件伴生壳，即可为其赋予完整的面板对接与流量治理能力：
+本项目采用 **`流量 -> 官方入站内核 -> 伴生壳（本地 SOCKS5 出口中枢）-> 直连或链式上游`** 架构，**不内嵌、不捆绑任何代理内核源码**。目前已内置四大主流官方二进制适配器——**`mita` (Mieru)**、**`xray` (Xray-core)**、**`singbox` (sing-box，含 VLESS / Hysteria2 / AnyTLS)** 与 **`hysteria` (独立官方 Hysteria2)**，安装运行这个 ~6 MB 的单文件伴生壳，即可为其赋予完整的面板对接与流量治理能力：
 
 1. **Xboard / UniProxy 面板对接**：拉取节点配置、周期同步用户表、两阶段防丢账流量上报（`SnapshotDelta -> CommitSnapshot`）。
 2. **不断流用户鉴权同步**：通过 `core.UserChanges` 只在认证凭据变动时触发内核热重载（如官方 `mita replace config` + `mita reload`、官方 `xray api adu`/`rmu`、或官方 `sing-box check` 校验 + 原子替换 + `SIGHUP`/`systemctl reload`），无变更或仅改限速时 **0 子进程调用、0 断流**。
@@ -13,7 +13,8 @@
 4. **双模式按 UUID 统计、限速与踢人**：
    - **原版官方内核模式**：
      - **`xray`**：通过内置 gRPC CLI (`xray api lsi/inbounduser/adu/rmu/statsquery/ado/adrules/rmrules/rmo`) 零停机热接管、热退出；**免打补丁即可直接开启 `-egress-user-passthrough`**（动态批量下发按用户 SOCKS5 出站与路由规则），为原版 `xray` 解锁单用户实时限速、删用户秒踢存量 TCP/UDP 连接与链式出站。
-     - **`singbox`**：同时支持 **VLESS + REALITY 与 Hysteria2 双协议 / 多节点 Topology**（以及 VMess/Trojan/SS/TUIC/AnyTLS）；**免打补丁即可直接开启 `-egress-user-passthrough`**（利用原生 `auth_user` 路由规则 + 按用户 SOCKS5 出站，彻底解决官方 `sing-box` 无 `with_v2ray_api` 与 `SIGHUP` 清零统计丢账问题），同时也支持被动轮询 `experimental.clash_api` `/connections`。
+     - **`singbox`**：同时支持 **VLESS + REALITY、Hysteria2、AnyTLS（含 `padding_scheme`）** 以及 VMess/Trojan/SS/TUIC 多协议与 Topology；**免打补丁即可直接开启 `-egress-user-passthrough`**（利用原生 `auth_user` 路由规则 + 按用户 SOCKS5 出站，彻底解决官方 `sing-box` 无 `with_v2ray_api` 与 `SIGHUP` 清零统计丢账问题），同时也支持被动轮询 `experimental.clash_api` `/connections`。
+     - **`hysteria`（独立官方 Hysteria2）**：通过纯标准库 HTTP/1.1 Keep-Alive 实时鉴权回调（`auth.type: http`）+ 原生 `trafficStats` API（`GET /traffic` 精准按用户计费 + `POST /kick` 先吊销再秒踢），**用户增删 0 重启、0 改配置**，并支持将出口接入壳子本地 SOCKS5 实现节点限速与链式出站。
      - **`mita`**：通过 `mita describe config`/`replace config`/`reload` 零停机热更新用户，`mita get metrics` 采集按 UUID 精准流量，`-node-rate-mbps` 与 `-upstream` 开箱即用。
    - **单规则 O(1) `$USER` 透传模式**：`mita` 配合 6 行 [`patches/mita-egress-user-passthrough.patch`](patches/mita-egress-user-passthrough.patch) 解锁 `-egress-user-passthrough`；超大用户数 `xray` 节点也可选用 9 行 [`patches/xray-socks-user-passthrough.patch`](patches/xray-socks-user-passthrough.patch) 配合 `XRAY_EGRESS_DOLLAR_USER=1` 将出站路由压缩为单条规则。
 
@@ -44,6 +45,12 @@
 │   ├── topology_panel.go     # 多节点 topology 面板协调器
 │   └── runtime_debug.go      # 可选 CSV 运行时/cgroup 内存诊断采样
 ├── adapter/                  # 【外部官方二进制伴生适配器目录】
+│   ├── hysteria/             # 独立官方 hysteria (Hysteria 2) 二进制适配器（实时 HTTP 鉴权回调 + /traffic + /kick，零重启）
+│   │   ├── adapter.go        # 实现 core.Driver 与 core.Engine，init() 自动注册 "hysteria"（别名 "hysteria2"/"hy2"）
+│   │   ├── auth_server.go    # 纯标准库零 net/http Keep-Alive HTTP/1.1 鉴权回调服务（支持先吊销防重连竞态）
+│   │   ├── api_client.go     # 纯标准库 trafficStats API 客户端（GET /traffic + POST /kick，启动基线去重与抗重启归零）
+│   │   ├── config.go         # ConfigIR -> Hysteria2 JSON、纯标准库 JSON/YAML 配置解析与 socks5 出口/ACL 注入
+│   │   └── hysteria_test.go  # 真实回环 Keep-Alive 鉴权、YAML 解析、基线增量、重启归零与踢人全链路单元测试
 │   ├── mita/                 # 官方 mita (Mieru 服务端) 二进制适配器（Attach 模式为主，支持可选 -exec-start）
 │   │   ├── adapter.go        # 实现 core.Driver 与 core.Engine，init() 自动注册 "mita"（别名 "mieru"）
 │   │   ├── config.go         # ConfigIR -> mita JSON、实时 mita describe config 接管、egress 代理/$USER 注入与用户映射
@@ -289,7 +296,31 @@
   -panel-hy2-node-id 22
 ```
 
-### 场景 3：被动 Clash API 模式（不修改 `sing-box` 出站路由）
+### 场景 3：部署或接管 AnyTLS 节点（通过官方 `sing-box` 1.12+）
+
+```bash
+# 从 Xboard 拉取 AnyTLS 节点配置（自动解析 padding_scheme、自签 TLS 证书或 REALITY）
+./mini-agent-shell xboard-generate-config \
+  --core singbox \
+  --node-mode anytls \
+  --panel-url https://panel.example.com \
+  --panel-token YOUR_TOKEN \
+  --panel-node-id 41 \
+  --out anytls.json
+
+# 启动并免补丁开启 Per-UUID 精准计费、单用户限速、删人秒踢与链式出站
+./mini-agent-shell \
+  -core singbox \
+  -config anytls.json \
+  -exec-start "/usr/bin/sing-box run -c anytls.json" \
+  -egress-user-passthrough \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 41 \
+  -panel-node-type anytls
+```
+
+### 场景 4：被动 Clash API 模式（不修改 `sing-box` 出站路由）
 
 若宿主机 `sing-box` 已配置复杂自定义分流/WARP/Topology 出站且不想经由本地 SOCKS5 出口中枢，可在 `sing-box` 配置中开启 `experimental.clash_api.external_controller`（如 `127.0.0.1:9090`），去掉 `-egress-user-passthrough`，外壳会自动使用纯标准库客户端轮询 `/connections`（自动读取 `secret`）：
 
@@ -301,6 +332,59 @@
   -panel-url https://panel.example.com \
   -panel-token YOUR_TOKEN \
   -panel-node-id 21
+```
+
+---
+
+## 快速上手：给宿主机独立官方 `hysteria` (Hysteria 2) 套壳（零重启 + 原生踢人）
+
+### 场景 1：纯 Attach 模式（接管已运行的官方 `hysteria-server`）
+
+宿主机 `/etc/hysteria/config.yaml`（或 `.json`）只需开启 `auth.type: http` 与 `trafficStats`：
+
+```yaml
+auth:
+  type: http
+  http:
+    url: http://127.0.0.1:18080/auth
+trafficStats:
+  listen: 127.0.0.1:9999
+  secret: your_secret
+```
+
+直接启动 `mini-agent-shell -core hysteria`，外壳会自动解析 YAML/JSON 配置中的 `auth.http.url` 与 `trafficStats`（也可用 `-core-api`、`HYSTERIA_API_SECRET`、`HYSTERIA_AUTH_LISTEN` 覆盖），起好本地 Keep-Alive HTTP 鉴权回调服务并开始按用户统计流量与删人秒踢：
+
+```bash
+./mini-agent-shell \
+  -core hysteria \
+  -config /etc/hysteria/config.yaml \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 22
+```
+
+- **用户增删 0 重启、0 改配置**：新用户秒连生效，删用户先在鉴权回调中即时吊销再调用 `POST /kick` 断开存量 QUIC 连接，消除自动重连竞态。
+- **精准计费与抗重启**：通过 `GET /traffic` 采集（自动映射服务端 `rx` 为用户上行、`tx` 为用户下行），启动 `Seed` 去重历史流量并兼容 `hysteria` 重启归零。
+
+### 场景 2：从 Xboard 一键生成官方 `hysteria` 配置并接入壳子出口限速/链式
+
+```bash
+./mini-agent-shell xboard-generate-config \
+  --core hysteria \
+  --panel-url https://panel.example.com \
+  --panel-token YOUR_TOKEN \
+  --panel-node-id 22 \
+  --out hysteria.json
+
+./mini-agent-shell \
+  -core hysteria \
+  -config hysteria.json \
+  -exec-start "/usr/local/bin/hysteria server -c hysteria.json" \
+  -node-rate-mbps 500 \
+  -upstream socks5://user:pass@127.0.0.1:10808 \
+  -panel-url https://panel.example.com \
+  -panel-token YOUR_TOKEN \
+  -panel-node-id 22
 ```
 
 ### 查询本地实时流量与健康状态
@@ -362,9 +446,9 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
 
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `-core` | `mita` | 外部官方二进制适配器名称（支持 `mita`/`mieru`、`xray`/`xray-core`/`vless`、`singbox`/`sing-box`/`sb` 等） |
-| `-core-bin` | `""` | 宿主机官方二进制路径（留空使用适配器默认名如 `mita`、`xray`、`sing-box`） |
-| `-core-api` | `""` | 外部内核控制面 API 地址（`xray` 默认 `127.0.0.1:10085`，`singbox` 可填 Clash API 如 `127.0.0.1:9090`；留空自动检测） |
+| `-core` | `mita` | 外部官方二进制适配器名称（支持 `mita`/`mieru`、`xray`/`xray-core`/`vless`、`singbox`/`sing-box`/`sb`、`hysteria`/`hysteria2`/`hy2`） |
+| `-core-bin` | `""` | 宿主机官方二进制路径（留空使用适配器默认名如 `mita`、`xray`、`sing-box`、`hysteria`） |
+| `-core-api` | `""` | 外部内核控制面 API 地址（`xray` 默认 `127.0.0.1:10085`，`singbox` Clash API 如 `127.0.0.1:9090`，`hysteria` `trafficStats` 默认 `127.0.0.1:9999`） |
 | `-exec-start` | `""` | 可选启动命令（Attach 模式下留空，由 systemd 管理官方内核；填写则在内核未运行时自动拉起） |
 | `-config` | `""` | 可选基础配置文件路径（`mita`/`xray` 留空读取现网运行态配置；`singbox` 留空默认 `/etc/sing-box/config.json`） |
 | `-inbound-tag` | `""` | 可选流量归属入站 Tag 过滤/覆盖（单入站 Attach 模式下自动绑定发现的真实入站 Tag） |

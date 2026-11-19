@@ -114,6 +114,8 @@ func ValidateNodeProtocol(node panelapi.NodeSpec, cfg panelapi.NodeConfig) error
 			return "hysteria"
 		case "mieru":
 			return "mieru"
+		case "anytls":
+			return "anytls"
 		default:
 			return strings.ToLower(strings.TrimSpace(p))
 		}
@@ -136,6 +138,8 @@ func InboundIRFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions
 		return hy2InboundIR(cfg, opts)
 	case "mieru":
 		return mieruInboundIR(cfg)
+	case "anytls":
+		return anytlsInboundIR(cfg, opts)
 	default:
 		return InboundIR{}, fmt.Errorf("unsupported node protocol %q", cfg.Protocol)
 	}
@@ -333,6 +337,71 @@ func mieruInboundIR(cfg panelapi.NodeConfig) (InboundIR, error) {
 	}, nil
 }
 
+func anytlsInboundIR(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (InboundIR, error) {
+	if cfg.ServerPort <= 0 || cfg.ServerPort > 65535 {
+		return InboundIR{}, fmt.Errorf("anytls server_port is missing")
+	}
+	as := cfg.EffectiveAnyTLSSettings()
+	tlsCfg := cfg.EffectiveTLSSettings()
+	serverName := firstNonEmpty(as.ServerName, "bing.com")
+
+	inb := InboundIR{
+		Tag:           "anytls-in",
+		Protocol:      "anytls",
+		Listen:        DefaultListen(cfg.ListenIP),
+		Port:          cfg.ServerPort,
+		PaddingScheme: as.PaddingScheme,
+	}
+
+	if tlsCfg.PrivateKey != "" {
+		handshakeHost := firstNonEmpty(tlsCfg.Dest, serverName)
+		handshakePort := 443
+		if tlsCfg.ServerPort.String() != "" {
+			if p, err := strconv.Atoi(tlsCfg.ServerPort.String()); err == nil && p > 0 {
+				handshakePort = p
+			}
+		}
+		shortIDs := []string{""}
+		if tlsCfg.ShortID != "" {
+			shortIDs = []string{tlsCfg.ShortID}
+		}
+		inb.Reality = &RealityIR{
+			Dest:          net.JoinHostPort(handshakeHost, strconv.Itoa(handshakePort)),
+			HandshakeHost: handshakeHost,
+			HandshakePort: handshakePort,
+			Xver:          tlsCfg.Xver.Uint64(),
+			ServerName:    serverName,
+			ServerNames:   []string{serverName},
+			PrivateKey:    tlsCfg.PrivateKey,
+			ShortIDs:      shortIDs,
+			Mldsa65Seed:   tlsCfg.Mldsa65Seed,
+		}
+		return inb, nil
+	}
+
+	outDir := filepath.Dir(opts.Out)
+	if outDir == "" {
+		outDir = "."
+	}
+	certPath := opts.CertPath
+	if certPath == "" {
+		certPath = filepath.Join(outDir, "cert.pem")
+	}
+	keyPath := opts.KeyPath
+	if keyPath == "" {
+		keyPath = filepath.Join(outDir, "key.pem")
+	}
+	if err := EnsureSelfSignedCert(certPath, keyPath, serverName); err != nil {
+		return InboundIR{}, err
+	}
+	inb.TLS = &TLSIR{
+		ServerName: serverName,
+		CertPath:   certPath,
+		KeyPath:    keyPath,
+	}
+	return inb, nil
+}
+
 // OutboundIRFromNodeSpec translates a topology node's Shadowsocks outbound spec into OutboundIR.
 func OutboundIRFromNodeSpec(node panelapi.NodeSpec) OutboundIR {
 	return OutboundIR{
@@ -391,7 +460,8 @@ func BuildTopologyConfigIR(topology panelapi.Topology, nodeConfigs map[string]pa
 			return ConfigIR{}, err
 		}
 		nodeOpts := XboardGenerateOptions{Out: out, CertPath: certPath, KeyPath: keyPath}
-		if len(topology.Nodes) > 1 && NormalizeNodeMode(node.NodeType) == "hy2" {
+		nodeMode := NormalizeNodeMode(node.NodeType)
+		if len(topology.Nodes) > 1 && (nodeMode == "hy2" || nodeMode == "anytls") {
 			base := filepath.Dir(out)
 			nodeOpts.CertPath = filepath.Join(base, "cert-"+node.NodeID+".pem")
 			nodeOpts.KeyPath = filepath.Join(base, "key-"+node.NodeID+".pem")
@@ -501,8 +571,22 @@ func FetchXboardConfigIR(ctx context.Context, opts XboardGenerateOptions) (strin
 			return "", ConfigIR{}, err
 		}
 		inbounds = append(inbounds, inbound)
+	case "anytls":
+		id := firstNonEmpty(opts.AnyTLSNodeID, opts.PanelNodeID)
+		if id == "" {
+			return "", ConfigIR{}, fmt.Errorf("anytls mode requires --panel-node-id or --anytls-node-id")
+		}
+		cfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, id, "anytls").FetchNodeConfig(ctx)
+		if err != nil {
+			return "", ConfigIR{}, err
+		}
+		inbound, err := InboundIRFromNodeConfig(cfg, opts)
+		if err != nil {
+			return "", ConfigIR{}, err
+		}
+		inbounds = append(inbounds, inbound)
 	default:
-		return "", ConfigIR{}, fmt.Errorf("--node-mode must be vless, hy2, both, or mieru")
+		return "", ConfigIR{}, fmt.Errorf("--node-mode must be vless, hy2, both, mieru, or anytls")
 	}
 	return mode, BuildConfigIRFromInbounds(inbounds), nil
 }

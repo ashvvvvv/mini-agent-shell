@@ -66,6 +66,7 @@ type XboardGenerateOptions struct {
 	VLESSNodeID     string
 	HY2NodeID       string
 	MieruNodeID     string
+	AnyTLSNodeID    string
 	Out             string
 	NodeTypeOutPath string
 	CertPath        string
@@ -80,6 +81,8 @@ func NormalizeNodeMode(v string) string {
 		return "hy2"
 	case "mieru", "mita":
 		return "mieru"
+	case "anytls":
+		return "anytls"
 	case "both", "dual", "all":
 		return "both"
 	default:
@@ -104,6 +107,7 @@ type BuildCapabilities struct {
 	VLESSInbound        bool   `json:"vless_inbound"`
 	Hysteria2Inbound    bool   `json:"hysteria2_inbound"`
 	MieruInbound        bool   `json:"mieru_inbound"`
+	AnyTLSInbound       bool   `json:"anytls_inbound"`
 	ShadowsocksOutbound bool   `json:"shadowsocks_outbound"`
 	DirectOutbound      bool   `json:"direct_outbound"`
 	UserRateLimit       bool   `json:"user_rate_limit"`
@@ -123,6 +127,10 @@ func ValidateTopologyCapabilities(topology panelapi.Topology, caps BuildCapabili
 		case "mieru":
 			if !caps.MieruInbound {
 				return fmt.Errorf("adapter %q does not support mieru inbound", caps.BuildID)
+			}
+		case "anytls":
+			if !caps.AnyTLSInbound {
+				return fmt.Errorf("adapter %q does not support anytls inbound", caps.BuildID)
 			}
 		}
 		if strings.EqualFold(node.Outbound.Type, "shadowsocks") || strings.EqualFold(node.Outbound.Type, "ss") {
