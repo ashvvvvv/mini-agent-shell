@@ -122,7 +122,10 @@ func evaluateHysteriaACLRules(source string, rules []string, matchedName string,
 			foundAll = true
 			break
 		}
-		if compact == "direct(all)" || compact == "default(all)" {
+		// Any preceding catch-all `<outbound>(all)` rule (direct, default, warp,
+		// reject, etc.) terminates ACL evaluation before traffic can reach our
+		// socks5 outbound (M-01).
+		if strings.HasSuffix(compact, "(all)") {
 			return false, fmt.Sprintf("%s rule %q precedes or overrides socks5 outbound %q", source, strings.TrimSpace(rule), matchedName)
 		}
 	}

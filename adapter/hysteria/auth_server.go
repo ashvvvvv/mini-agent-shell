@@ -26,8 +26,9 @@ type authServer struct {
 	hook         *core.TrafficHook
 	wg           sync.WaitGroup
 
-	revMu   sync.RWMutex
-	revoked map[string]struct{} // IDs marked revoked before POST /kick to close any reconnect race window
+	revMu        sync.RWMutex
+	revoked      map[string]struct{} // deleted user IDs marked revoked before POST /kick
+	revokedCreds map[string]struct{} // rotated old secrets blocked before POST /kick while allowing new secrets (H-01)
 }
 
 func startAuthServer(listenAddr, expectedPath string, hook *core.TrafficHook) (*authServer, error) {
@@ -167,28 +168,40 @@ func (s *authServer) handleConn(conn net.Conn) {
 	}
 }
 
-func (s *authServer) setRevoked(revokedIDs []string, activeIDs []string) {
+func (s *authServer) setRevoked(deletedIDs, activeIDs, rotatedOldCreds []string) {
 	if s == nil {
 		return
 	}
 	s.revMu.Lock()
 	defer s.revMu.Unlock()
-	if s.revoked == nil && len(revokedIDs) > 0 {
-		s.revoked = make(map[string]struct{}, len(revokedIDs))
+	if s.revoked == nil && len(deletedIDs) > 0 {
+		s.revoked = make(map[string]struct{}, len(deletedIDs))
 	}
-	for _, id := range revokedIDs {
+	for _, id := range deletedIDs {
 		s.revoked[id] = struct{}{}
 	}
 	for _, id := range activeIDs {
 		delete(s.revoked, id)
 	}
+	if len(rotatedOldCreds) == 0 {
+		s.revokedCreds = nil
+	} else {
+		creds := make(map[string]struct{}, len(rotatedOldCreds))
+		for _, c := range rotatedOldCreds {
+			if c != "" {
+				creds[c] = struct{}{}
+			}
+		}
+		s.revokedCreds = creds
+	}
 }
 
-func (s *authServer) isRevoked(resolvedID string) bool {
+func (s *authServer) isRevoked(resolvedID, matchedSecret string) bool {
 	s.revMu.RLock()
-	_, bad := s.revoked[resolvedID]
+	_, badID := s.revoked[resolvedID]
+	_, badCred := s.revokedCreds[matchedSecret]
 	s.revMu.RUnlock()
-	return bad
+	return badID || badCred
 }
 
 func (s *authServer) authenticate(body []byte) string {
@@ -209,6 +222,7 @@ func (s *authServer) authenticate(body []byte) string {
 	}
 
 	users := s.hook.Users()
+	matchedSecret := credential
 	resolvedID, ok := users.AuthenticateCredential(credential)
 	if !ok {
 		// Support optional "<label>:<secret>" format while still strictly
@@ -220,11 +234,12 @@ func (s *authServer) authenticate(body []byte) string {
 					return `{"ok":false}`
 				}
 				resolvedID = id
+				matchedSecret = pass
 				ok = true
 			}
 		}
 	}
-	if !ok || resolvedID == "" || s.isRevoked(resolvedID) {
+	if !ok || resolvedID == "" || s.isRevoked(resolvedID, matchedSecret) {
 		return `{"ok":false}`
 	}
 	out, err := json.Marshal(struct {

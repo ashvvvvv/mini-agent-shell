@@ -530,23 +530,6 @@ func main() {
 		panel = panelapi.LocalUsers{Path: *users}
 	}
 
-	if checkpoint != nil {
-		go func() {
-			ticker := time.NewTicker(10 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if err := checkpoint.Save(h.SnapshotDelta()); err != nil {
-						log.Printf("periodic checkpoint save warning: %v", err)
-					}
-				}
-			}
-		}()
-	}
-
 	var syncer *panelapi.Syncer
 	var syncerDone <-chan struct{}
 	if panel != nil {
@@ -564,6 +547,27 @@ func main() {
 			Every:          *panelEvery,
 		}
 		syncerDone = syncer.Start(ctx)
+	}
+
+	if checkpoint != nil {
+		go func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if syncer != nil {
+						// Serialize snapshot + persist under syncer.flushMu so a periodic
+						// save can never overwrite a newer post-commit checkpoint (H-02).
+						syncer.SavePending()
+					} else if err := checkpoint.Save(h.SnapshotDelta()); err != nil {
+						log.Printf("periodic checkpoint save warning: %v", err)
+					}
+				}
+			}
+		}()
 	}
 
 	<-ctx.Done()

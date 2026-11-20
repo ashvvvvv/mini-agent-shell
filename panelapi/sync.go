@@ -61,6 +61,16 @@ func (s *Syncer) FinalFlush(ctx context.Context) {
 	s.flush(ctx)
 }
 
+// SavePending snapshots uncommitted traffic and persists it via PersistPending
+// while holding flushMu so periodic checkpoint writes can never interleave with
+// PushTraffic + Commit and overwrite a newer empty checkpoint with a stale
+// pre-commit snapshot (H-02).
+func (s *Syncer) SavePending() {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.persistRemaining()
+}
+
 func (s *Syncer) syncOnce(ctx context.Context) {
 	if s.Panel == nil {
 		return

@@ -65,10 +65,15 @@ func (Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core.E
 	return NewEngine(opts, hook)
 }
 
+type pendingKickEntry struct {
+	gen      uint64
+	isRotate bool // true when queued by credential rotation (must survive activeIDs across retries)
+}
+
 // Engine connects an official Hysteria 2 binary to mini-agent-shell with zero
 // config reloads on user changes:
 //   - Strict credential-only HTTP auth callback (`auth.type: http`)
-//   - Persistent retryable kick queue (`POST /kick`) for revoked users
+//   - Persistent retryable kick queue (`POST /kick`) for deleted & rotated users
 //   - Verified mandatory `trafficStats` API (`GET /traffic`) with baseline seeding
 //   - Safe ACL-preserving SOCKS5 egress injection for managed JSON configs
 type Engine struct {
@@ -81,7 +86,7 @@ type Engine struct {
 	statsAddr   string
 	statsSecret string
 	authSrv     *authServer
-	pendingKick map[string]uint64 // id -> monotonic kick generation (R-04)
+	pendingKick map[string]pendingKickEntry // id -> monotonic kick generation & kind (R-04 / H-01)
 	kickGen     uint64
 	reconciled  bool // true once initial GET /online reconciliation succeeds after startup (R-04)
 	managedCmd  *exec.Cmd
@@ -99,7 +104,7 @@ func NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (*Engine, error)
 		inboundTag:  tag,
 		hook:        hook,
 		tracker:     NewMetricsTracker(),
-		pendingKick: make(map[string]uint64),
+		pendingKick: make(map[string]pendingKickEntry),
 	}, nil
 }
 
@@ -334,32 +339,54 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 	old := oldByInbound[e.inboundTag]
 
 	activeIDs := make([]string, 0, len(next))
-	activeSet := make(map[string]struct{}, len(next))
+	activeUsers := make(map[string]panelapi.User, len(next))
 	for _, u := range next {
 		if u.ID > 0 {
 			idStr := strconv.Itoa(u.ID)
 			activeIDs = append(activeIDs, idStr)
-			activeSet[idStr] = struct{}{}
+			activeUsers[idStr] = u
 		}
 	}
 
-	seenRemoved := make(map[string]struct{})
-	var removedIDs []string
-	addRemoved := func(id string) {
+	seenDeleted := make(map[string]struct{})
+	var deletedIDs []string
+	addDeleted := func(id string) {
 		if id == "" {
 			return
 		}
-		if _, dup := seenRemoved[id]; !dup {
-			seenRemoved[id] = struct{}{}
-			removedIDs = append(removedIDs, id)
+		if _, dup := seenDeleted[id]; !dup {
+			seenDeleted[id] = struct{}{}
+			deletedIDs = append(deletedIDs, id)
 		}
 	}
+
+	seenRotated := make(map[string]struct{})
+	var rotatedIDs []string
+	var rotatedOldCreds []string
 
 	if len(old) > 0 {
 		removed, _ := core.UserChanges(old, next)
 		for _, u := range removed {
-			if u.ID > 0 {
-				addRemoved(strconv.Itoa(u.ID))
+			if u.ID <= 0 {
+				continue
+			}
+			idStr := strconv.Itoa(u.ID)
+			if newUser, stillActive := activeUsers[idStr]; stillActive {
+				// H-01: Credential rotation (same panel ID, changed UUID/password).
+				// Must kick old sessions AND keep the pending kick across retries,
+				// without locking out the user's new credentials.
+				if _, dup := seenRotated[idStr]; !dup {
+					seenRotated[idStr] = struct{}{}
+					rotatedIDs = append(rotatedIDs, idStr)
+				}
+				if u.UUID != "" && u.UUID != newUser.UUID && u.UUID != newUser.Password {
+					rotatedOldCreds = append(rotatedOldCreds, u.UUID)
+				}
+				if u.Password != "" && u.Password != newUser.Password && u.Password != newUser.UUID {
+					rotatedOldCreds = append(rotatedOldCreds, u.Password)
+				}
+			} else {
+				addDeleted(idStr)
 			}
 		}
 	}
@@ -384,8 +411,8 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 			reconciledOK = true
 			for id, conns := range online {
 				if conns > 0 {
-					if _, active := activeSet[id]; !active {
-						addRemoved(id)
+					if _, active := activeUsers[id]; !active {
+						addDeleted(id)
 					}
 				}
 			}
@@ -397,19 +424,28 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 	if reconciledOK {
 		e.reconciled = true
 	}
-	for _, id := range removedIDs {
+	for _, id := range deletedIDs {
 		e.kickGen++
-		e.pendingKick[id] = e.kickGen
+		e.pendingKick[id] = pendingKickEntry{gen: e.kickGen, isRotate: false}
 	}
 	for _, id := range activeIDs {
-		delete(e.pendingKick, id)
+		// Clear stale deletion kicks if a deleted account was re-enabled, but
+		// preserve credential-rotation kicks so they retry until POST /kick succeeds.
+		if entry, exists := e.pendingKick[id]; exists && !entry.isRotate {
+			delete(e.pendingKick, id)
+		}
+	}
+	for _, id := range rotatedIDs {
+		e.kickGen++
+		e.pendingKick[id] = pendingKickEntry{gen: e.kickGen, isRotate: true}
 	}
 	e.mu.Unlock()
 
-	// Mark removed users revoked BEFORE POST /kick so auto-reconnecting clients
-	// cannot slip back in during the kick round-trip, and un-revoke re-added users.
+	// Block deleted IDs and rotated old credentials BEFORE POST /kick so
+	// auto-reconnecting clients cannot slip back in during the kick round-trip,
+	// while immediately allowing re-added accounts and rotated new credentials.
 	if authSrv != nil {
-		authSrv.setRevoked(removedIDs, activeIDs)
+		authSrv.setRevoked(deletedIDs, activeIDs, rotatedOldCreds)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -449,8 +485,8 @@ func (e *Engine) flushPendingKicks(ctx context.Context) {
 	}
 	sent := make(map[string]uint64, len(e.pendingKick))
 	ids := make([]string, 0, len(e.pendingKick))
-	for id, gen := range e.pendingKick {
-		sent[id] = gen
+	for id, entry := range e.pendingKick {
+		sent[id] = entry.gen
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
@@ -465,7 +501,7 @@ func (e *Engine) flushPendingKicks(ctx context.Context) {
 
 	e.mu.Lock()
 	for id, sentGen := range sent {
-		if curGen, ok := e.pendingKick[id]; ok && curGen == sentGen {
+		if cur, ok := e.pendingKick[id]; ok && cur.gen == sentGen {
 			delete(e.pendingKick, id)
 		}
 	}

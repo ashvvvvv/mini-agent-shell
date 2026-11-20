@@ -635,6 +635,49 @@ acl:
 		t.Fatalf("expected Attach Mode with valid acl.file routing to shell-egress(all) to succeed, got %v", err)
 	}
 	_ = engACLFile.Close()
+
+	// 11. M-01: Any preceding catch-all `<other>(all)` rule (e.g. `warp(all)`)
+	//     before `shell-egress(all)` MUST fail verification because traffic
+	//     would never reach the local SOCKS5 egress hub!
+	authAddr12 := reserveFreeLocalAddr(t)
+	shadowedYAML := filepath.Join(dir, "shadowed_acl.yaml")
+	if err := os.WriteFile(shadowedYAML, []byte(fmt.Sprintf(`listen: :443
+auth:
+  type: http
+  http:
+    url: http://%s/auth
+trafficStats:
+  listen: %s
+  secret: good_secret
+outbounds:
+  - name: direct
+    type: direct
+  - name: warp
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:40000
+  - name: shell-egress
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:10809
+      username: sh_u
+      password: sh_p
+acl:
+  inline:
+    - warp(all)
+    - shell-egress(all)
+`, authAddr12, mock.Addr())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engShadowed, _ := NewEngine(core.AttachOptions{
+		ConfigPath: shadowedYAML,
+		EgressProxy: &core.EgressEndpoint{
+			Host: "127.0.0.1", Port: 10809, Username: "sh_u", Password: "sh_p",
+		},
+	}, core.NewTrafficHook(core.NewUserManager(500)))
+	if err := engShadowed.Start(); err == nil || !strings.Contains(err.Error(), "precedes or overrides") {
+		t.Fatalf("M-01 VIOLATION: expected warp(all) preceding shell-egress(all) to fail, got %v", err)
+	}
 }
 
 func TestMarshalHysteriaConfigIRAndSafeACLPreservingInjection(t *testing.T) {
@@ -823,7 +866,7 @@ trafficStats:
 	// Seed generation 1 for user "301" and start flushPendingKicks in background.
 	eng.mu.Lock()
 	eng.kickGen = 1
-	eng.pendingKick["301"] = 1
+	eng.pendingKick["301"] = pendingKickEntry{gen: 1}
 	eng.mu.Unlock()
 
 	done := make(chan struct{})
@@ -842,7 +885,7 @@ trafficStats:
 	// While gen 1 is in-flight, user "301" is re-added and re-revoked (generation 2!).
 	eng.mu.Lock()
 	eng.kickGen = 2
-	eng.pendingKick["301"] = 2
+	eng.pendingKick["301"] = pendingKickEntry{gen: 2}
 	eng.mu.Unlock()
 
 	// Release gen 1 -> returns 200 OK.
@@ -851,10 +894,10 @@ trafficStats:
 
 	// R-04: Gen 1 completion MUST NOT erase gen 2 from pendingKick!
 	eng.mu.Lock()
-	remGen, stillPending := eng.pendingKick["301"]
+	remEntry, stillPending := eng.pendingKick["301"]
 	eng.mu.Unlock()
-	if !stillPending || remGen != 2 {
-		t.Fatalf("R-04 VIOLATION: stale flushPendingKicks erased newer kick generation (stillPending=%v gen=%d, want true/2)", stillPending, remGen)
+	if !stillPending || remEntry.gen != 2 {
+		t.Fatalf("R-04 VIOLATION: stale flushPendingKicks erased newer kick generation (stillPending=%v gen=%d, want true/2)", stillPending, remEntry.gen)
 	}
 
 	// Next flush drains gen 2.
@@ -946,5 +989,112 @@ func TestHysteriaManagedJSONRollsBackConfigOnProbeFailure(t *testing.T) {
 		if fi.Mode().Perm() != 0o640 {
 			t.Fatalf("M-02 VIOLATION: expected preserved 0640 after rollback, got %04o", fi.Mode().Perm())
 		}
+	}
+}
+
+func TestHysteriaCredentialRotationKicksOldSessionsAndRetries(t *testing.T) {
+	mock := startMockHysteriaStatsServer(t, "hy2_secret", `{}`)
+	authAddrCfg := reserveFreeLocalAddr(t)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf(`listen: :443
+auth:
+  type: http
+  http:
+    url: http://%s/auth
+trafficStats:
+  listen: %s
+  secret: hy2_secret
+`, authAddrCfg, mock.Addr())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(mgr)
+	eng, _ := NewEngine(core.AttachOptions{ConfigPath: cfgPath}, hook)
+	if err := eng.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer eng.Close()
+
+	uOld := panelapi.User{ID: 301, UUID: "old-uuid-301", Name: "alice"}
+	if err := mgr.ApplyEngine(eng, []panelapi.User{uOld}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkAuth := func(cred string) (bool, string) {
+		addr := strings.TrimSuffix(strings.TrimPrefix(eng.AuthURL(), "http://"), "/auth")
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		body := fmt.Sprintf(`{"addr":"1.2.3.4:5555","auth":%q,"tx":1000}`, cred)
+		req := fmt.Sprintf("POST /auth HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", addr, len(body), body)
+		_, _ = c.Write([]byte(req))
+		br := bufio.NewReader(c)
+		_, _ = br.ReadString('\n')
+		for {
+			l, err := br.ReadString('\n')
+			if err != nil || strings.TrimSpace(l) == "" {
+				break
+			}
+		}
+		rb, _ := io.ReadAll(br)
+		var out struct {
+			OK bool   `json:"ok"`
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(rb, &out)
+		return out.OK, out.ID
+	}
+
+	if ok, id := checkAuth("old-uuid-301"); !ok || id != "301" {
+		t.Fatalf("initial auth = (%v, %q), want (true, \"301\")", ok, id)
+	}
+
+	// Simulate transient POST /kick 500 during credential rotation (same ID 301, new UUID!).
+	mock.mu.Lock()
+	mock.kickStatus = 500
+	mock.mu.Unlock()
+
+	uRotated := panelapi.User{ID: 301, UUID: "new-uuid-301", Name: "alice"}
+	if err := mgr.ApplyEngine(eng, []panelapi.User{uRotated}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Old UUID MUST fail auth immediately; new UUID MUST work immediately without lockout.
+	if ok, _ := checkAuth("old-uuid-301"); ok {
+		t.Fatal("H-01 VIOLATION: old rotated UUID unexpectedly authenticated")
+	}
+	if ok, id := checkAuth("new-uuid-301"); !ok || id != "301" {
+		t.Fatalf("new rotated UUID auth = (%v, %q), want (true, \"301\")", ok, id)
+	}
+
+	// Recover POST /kick to 200 OK; next sync has NO user changes, yet the pending
+	// rotation kick for active ID "301" MUST survive and execute!
+	mock.mu.Lock()
+	mock.kickStatus = 200
+	mock.mu.Unlock()
+
+	if err := mgr.ApplyEngine(eng, []panelapi.User{uRotated}); err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	kickedAfterRetry := append([][]string(nil), mock.kicked...)
+	mock.mu.Unlock()
+	if len(kickedAfterRetry) != 1 || len(kickedAfterRetry[0]) != 1 || kickedAfterRetry[0][0] != "301" {
+		t.Fatalf("H-01 VIOLATION: rotated credential failed to kick [[\"301\"]] on retry; got %v", kickedAfterRetry)
+	}
+
+	// Next unchanged sync must NOT re-kick already-drained rotation.
+	if err := mgr.ApplyEngine(eng, []panelapi.User{uRotated}); err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	totalKicks := len(mock.kicked)
+	mock.mu.Unlock()
+	if totalKicks != 1 {
+		t.Fatalf("expected rotation kick to drain after 200 OK, got %d total kicks", totalKicks)
 	}
 }
