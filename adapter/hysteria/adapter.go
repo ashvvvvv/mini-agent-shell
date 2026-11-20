@@ -176,13 +176,13 @@ func (e *Engine) Start() error {
 	}
 
 	// Verify egress proxy (address, credentials, AND ACL/default-outbound routing)
-	// is genuinely wired into hysteria instead of silently ignoring it (M-03).
-	if e.opts.EgressProxy != nil && !canRewriteJSON {
+	// is genuinely wired into hysteria unless HYSTERIA_TRUST_EXTERNAL_AUTH=1 (M-03).
+	if e.opts.EgressProxy != nil && !canRewriteJSON && !trustExternalAuth {
 		if cfgPath == "" {
-			return fmt.Errorf("hysteria attach mode with local socks5 egress requires -config <path> to verify matching socks5 outbound credentials and ACL routing")
+			return fmt.Errorf("hysteria attach mode with local socks5 egress requires -config <path> to verify matching socks5 outbound credentials and ACL routing (or set HYSTERIA_TRUST_EXTERNAL_AUTH=1)")
 		}
-		if ok, reason := meta.HasVerifiedSocks5Egress(e.opts.EgressProxy.Host, e.opts.EgressProxy.Port, e.opts.EgressProxy.Username, e.opts.EgressProxy.Password); !ok {
-			return fmt.Errorf("hysteria attach mode cannot hot-inject local socks5 egress %s:%d into externally managed config %q (%s); configure an explicit matching socks5 outbound (including username/password) + ACL with fixed -egress-listen, or launch a JSON config via -exec-start",
+		if ok, reason := meta.HasVerifiedSocks5Egress(cfgPath, e.opts.EgressProxy.Host, e.opts.EgressProxy.Port, e.opts.EgressProxy.Username, e.opts.EgressProxy.Password); !ok {
+			return fmt.Errorf("hysteria attach mode cannot hot-inject local socks5 egress %s:%d into externally managed config %q (%s); configure an explicit matching socks5 outbound (including username/password) + ACL with fixed -egress-listen, launch a JSON config via -exec-start, or set HYSTERIA_TRUST_EXTERNAL_AUTH=1",
 				e.opts.EgressProxy.Host, e.opts.EgressProxy.Port, cfgPath, reason)
 		}
 	}

@@ -559,6 +559,82 @@ acl:
 		t.Fatalf("M-03: expected verified Attach Mode socks5+ACL config to succeed, got %v", err)
 	}
 	_ = engVerified.Close()
+
+	// 10. Valid YAML flow sequence (`acl.inline: [...]`) and readable `acl.file`
+	//     containing `shell-egress(all)` MUST succeed without false rejection.
+	authAddr10 := reserveFreeLocalAddr(t)
+	flowYAML := filepath.Join(dir, "flow_acl.yaml")
+	if err := os.WriteFile(flowYAML, []byte(fmt.Sprintf(`listen: :443
+auth:
+  type: http
+  http:
+    url: http://%s/auth
+trafficStats:
+  listen: %s
+  secret: good_secret
+outbounds:
+  - name: direct
+    type: direct
+  - name: shell-egress
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:10809
+      username: sh_u
+      password: sh_p
+acl:
+  inline: ["reject(10.0.0.0/8)", "shell-egress(all)"]
+`, authAddr10, mock.Addr())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engFlow, _ := NewEngine(core.AttachOptions{
+		ConfigPath: flowYAML,
+		EgressProxy: &core.EgressEndpoint{
+			Host: "127.0.0.1", Port: 10809, Username: "sh_u", Password: "sh_p",
+		},
+	}, core.NewTrafficHook(core.NewUserManager(500)))
+	if err := engFlow.Start(); err != nil {
+		t.Fatalf("expected valid flow-sequence acl.inline YAML to succeed, got %v", err)
+	}
+	_ = engFlow.Close()
+
+	authAddr11 := reserveFreeLocalAddr(t)
+	aclTxtPath := filepath.Join(dir, "custom_acl.txt")
+	if err := os.WriteFile(aclTxtPath, []byte("# reject lan\nreject(10.0.0.0/8)\nshell-egress(all)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aclFileYAML := filepath.Join(dir, "acl_file.yaml")
+	if err := os.WriteFile(aclFileYAML, []byte(fmt.Sprintf(`listen: :443
+auth:
+  type: http
+  http:
+    url: http://%s/auth
+trafficStats:
+  listen: %s
+  secret: good_secret
+outbounds:
+  - name: direct
+    type: direct
+  - name: shell-egress
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:10809
+      username: sh_u
+      password: sh_p
+acl:
+  file: custom_acl.txt
+`, authAddr11, mock.Addr())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engACLFile, _ := NewEngine(core.AttachOptions{
+		ConfigPath: aclFileYAML,
+		EgressProxy: &core.EgressEndpoint{
+			Host: "127.0.0.1", Port: 10809, Username: "sh_u", Password: "sh_p",
+		},
+	}, core.NewTrafficHook(core.NewUserManager(500)))
+	if err := engACLFile.Start(); err != nil {
+		t.Fatalf("expected Attach Mode with valid acl.file routing to shell-egress(all) to succeed, got %v", err)
+	}
+	_ = engACLFile.Close()
 }
 
 func TestMarshalHysteriaConfigIRAndSafeACLPreservingInjection(t *testing.T) {

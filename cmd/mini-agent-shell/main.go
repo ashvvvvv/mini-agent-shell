@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -58,51 +57,12 @@ func redactUpstreamURL(raw string) string {
 	return u.String()
 }
 
-func resolveStateFilePath(flagVal, coreName, nodeID, hy2NodeID, topologyPath string) string {
+func resolveStateFilePath(flagVal string) string {
 	v := strings.TrimSpace(flagVal)
-	if strings.EqualFold(v, "none") || v == "-" {
+	if v == "" || strings.EqualFold(v, "none") || v == "-" {
 		return ""
 	}
-	if v != "" {
-		return v
-	}
-	parts := []string{sanitizeFilenamePart(coreName)}
-	if id := sanitizeFilenamePart(nodeID); id != "" {
-		parts = append(parts, id)
-	}
-	if hid := sanitizeFilenamePart(hy2NodeID); hid != "" {
-		parts = append(parts, "hy2-"+hid)
-	}
-	if tp := strings.TrimSpace(topologyPath); tp != "" {
-		parts = append(parts, "topo-"+sanitizeFilenamePart(filepath.Base(tp)))
-	}
-	fileName := "mini-agent-shell-" + strings.Join(parts, "-") + ".state.json"
-
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		const rootStateDir = "/var/lib/mini-agent-shell"
-		if err := os.MkdirAll(rootStateDir, 0o700); err == nil {
-			return filepath.Join(rootStateDir, fileName)
-		}
-	}
-	userDir := filepath.Join(os.TempDir(), fmt.Sprintf("mini-agent-shell-%d", os.Getuid()))
-	return filepath.Join(userDir, fileName)
-}
-
-func sanitizeFilenamePart(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
-			b.WriteRune(r)
-		} else {
-			b.WriteByte('_')
-		}
-	}
-	return b.String()
+	return v
 }
 
 // statsPoller debounces on-demand PollStats calls from /stats queries so rapid
@@ -343,7 +303,7 @@ func main() {
 
 	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita, xray, singbox, hysteria)")
 	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita, xray, sing-box, hysteria)")
-	coreAPI := flag.String("core-api", "", "optional external core control API address (e.g. 127.0.0.1:10085 for xray, 127.0.0.1:9090 for sing-box, 127.0.0.1:9999 for hysteria)")
+	coreAPI := flag.String("core-api", "", "optional external core control API address (e.g. 127.0.0.1:10085 for xray, 127.0.0.1:9999 for hysteria)")
 	execStart := flag.String("exec-start", "", "optional command to start the external binary if not managed by systemd")
 	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode (singbox defaults to /etc/sing-box/config.json)")
 	inboundTag := flag.String("inbound-tag", "", "optional inbound tag filter/override for traffic stats attribution")
@@ -351,7 +311,7 @@ func main() {
 	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
 	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray & singbox; injects $USER for patched mita)")
 	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local read-only stats API listen addr; empty disables; supports unix:/path.sock")
-	stateFile := flag.String("state-file", "", "path to crash-recoverable pending traffic checkpoint file (empty uses per-instance default in temp dir; set 'none' to disable)")
+	stateFile := flag.String("state-file", "", "optional path to persist uncommitted traffic deltas across crashes (disabled by default to keep sidecar stateless)")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
 	panelToken := flag.String("panel-token", "", "Panel API node token")
@@ -449,7 +409,7 @@ func main() {
 	h := core.NewTrafficHook(userManager)
 
 	var checkpoint *core.TrafficCheckpoint
-	if resolvedState := resolveStateFilePath(*stateFile, driver.Name(), *panelNodeID, *panelHY2NodeID, *topologyPath); resolvedState != "" {
+	if resolvedState := resolveStateFilePath(*stateFile); resolvedState != "" {
 		checkpoint = core.NewTrafficCheckpoint(resolvedState)
 		if restored, err := checkpoint.Load(h); err != nil {
 			log.Printf("load traffic checkpoint %s warning: %v", resolvedState, err)

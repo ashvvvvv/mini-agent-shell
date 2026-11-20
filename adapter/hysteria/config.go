@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -44,9 +46,9 @@ type hysteriaConfigMeta struct {
 
 // HasVerifiedSocks5Egress verifies that the Hysteria 2 config both defines a
 // socks5 outbound matching (host, port, user, pass) AND routes traffic to it
-// either as the default first outbound or via an active `<name>(all)` acl.inline
-// rule (M-03).
-func (m hysteriaConfigMeta) HasVerifiedSocks5Egress(host string, port int, user, pass string) (bool, string) {
+// either as the default first outbound or via an active `<name>(all)` rule in
+// `acl.inline` or `acl.file` (M-03).
+func (m hysteriaConfigMeta) HasVerifiedSocks5Egress(cfgPath, host string, port int, user, pass string) (bool, string) {
 	wantAddr := normalizeDialAddr(net.JoinHostPort(host, strconv.Itoa(port)))
 	matchedIdx := -1
 	matchedName := ""
@@ -75,33 +77,26 @@ func (m hysteriaConfigMeta) HasVerifiedSocks5Egress(host string, port int, user,
 	}
 
 	if strings.TrimSpace(m.ACLFile) != "" {
-		return false, fmt.Sprintf("config uses external acl.file %q; cannot verify traffic routes to socks5 outbound %q", m.ACLFile, matchedName)
+		aclPath := strings.TrimSpace(m.ACLFile)
+		if !filepath.IsAbs(aclPath) && cfgPath != "" {
+			aclPath = filepath.Join(filepath.Dir(cfgPath), aclPath)
+		}
+		rawACL, err := os.ReadFile(aclPath)
+		if err != nil {
+			return false, fmt.Sprintf("cannot read acl.file %q to verify routing to socks5 outbound %q: %v", aclPath, matchedName, err)
+		}
+		var fileRules []string
+		for _, line := range strings.Split(string(rawACL), "\n") {
+			r := strings.TrimSpace(stripYAMLComment(line))
+			if r != "" {
+				fileRules = append(fileRules, r)
+			}
+		}
+		return evaluateHysteriaACLRules("acl.file", fileRules, matchedName, matchedIdx)
 	}
 
 	if len(m.ACLInline) > 0 {
-		wantRule := strings.ToLower(matchedName) + "(all)"
-		foundAll := false
-		for _, rule := range m.ACLInline {
-			compact := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rule), " ", ""))
-			if compact == "" {
-				continue
-			}
-			if matchedName != "" && compact == wantRule {
-				foundAll = true
-				break
-			}
-			if compact == "direct(all)" || compact == "default(all)" {
-				return false, fmt.Sprintf("acl.inline rule %q precedes or overrides socks5 outbound %q", strings.TrimSpace(rule), matchedName)
-			}
-		}
-		if foundAll {
-			return true, ""
-		}
-		// Unmatched ACL traffic falls through to outbounds[0] in Hysteria 2.
-		if matchedIdx == 0 {
-			return true, ""
-		}
-		return false, fmt.Sprintf("socks5 outbound %q is not outbounds[0] and acl.inline has no %s(all) rule", matchedName, matchedName)
+		return evaluateHysteriaACLRules("acl.inline", m.ACLInline, matchedName, matchedIdx)
 	}
 
 	// Without ACL, Hysteria 2 routes all traffic to outbounds[0].
@@ -113,6 +108,28 @@ func (m hysteriaConfigMeta) HasVerifiedSocks5Egress(host string, port int, user,
 		defaultName = m.Outbounds[0].Name
 	}
 	return false, fmt.Sprintf("socks5 outbound %q is at outbounds[%d] (default outbound is %q) without an acl.inline %s(all) rule", matchedName, matchedIdx, defaultName, matchedName)
+}
+
+func evaluateHysteriaACLRules(source string, rules []string, matchedName string, matchedIdx int) (bool, string) {
+	wantRule := strings.ToLower(matchedName) + "(all)"
+	foundAll := false
+	for _, rule := range rules {
+		compact := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rule), " ", ""))
+		if compact == "" {
+			continue
+		}
+		if matchedName != "" && compact == wantRule {
+			foundAll = true
+			break
+		}
+		if compact == "direct(all)" || compact == "default(all)" {
+			return false, fmt.Sprintf("%s rule %q precedes or overrides socks5 outbound %q", source, strings.TrimSpace(rule), matchedName)
+		}
+	}
+	if foundAll || matchedIdx == 0 {
+		return true, ""
+	}
+	return false, fmt.Sprintf("socks5 outbound %q is not outbounds[0] and %s has no %s(all) rule", matchedName, source, matchedName)
 }
 
 // isConcreteListenAddr checks that addr has an explicit non-zero TCP port.
@@ -398,6 +415,8 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 			meta.StatsSecret = val
 		case "acl.file":
 			meta.ACLFile = val
+		case "acl.inline":
+			meta.ACLInline = append(meta.ACLInline, parseYAMLFlowList(val)...)
 		case "outbounds.name":
 			if len(meta.Outbounds) > 0 {
 				meta.Outbounds[len(meta.Outbounds)-1].Name = val
@@ -462,6 +481,47 @@ func unquoteYAMLValue(v string) string {
 		}
 	}
 	return v
+}
+
+// parseYAMLFlowList parses a single-line YAML flow sequence such as
+// `["reject(10.0.0.0/8)", "shell-egress(all)"]` or `[direct(all)]`.
+func parseYAMLFlowList(v string) []string {
+	s := strings.TrimSpace(v)
+	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+		if s != "" {
+			return []string{unquoteYAMLValue(s)}
+		}
+		return nil
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	if inner == "" {
+		return nil
+	}
+	var out []string
+	var cur strings.Builder
+	inSingle, inDouble := false, false
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		switch {
+		case c == '\'' && !inDouble:
+			inSingle = !inSingle
+			cur.WriteByte(c)
+		case c == '"' && !inSingle:
+			inDouble = !inDouble
+			cur.WriteByte(c)
+		case c == ',' && !inSingle && !inDouble:
+			if item := unquoteYAMLValue(strings.TrimSpace(cur.String())); item != "" {
+				out = append(out, item)
+			}
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if item := unquoteYAMLValue(strings.TrimSpace(cur.String())); item != "" {
+		out = append(out, item)
+	}
+	return out
 }
 
 func normalizeDialAddr(listen string) string {
