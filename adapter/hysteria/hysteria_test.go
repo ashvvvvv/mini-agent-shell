@@ -678,6 +678,41 @@ acl:
 	if err := engShadowed.Start(); err == nil || !strings.Contains(err.Error(), "precedes or overrides") {
 		t.Fatalf("M-01 VIOLATION: expected warp(all) preceding shell-egress(all) to fail, got %v", err)
 	}
+
+	// 12. Hysteria v2.14+ expr `acl.rules` / `acl.rulesFile` MUST NOT falsely
+	//     report verified egress even if shell-egress is outbounds[0].
+	authAddr13 := reserveFreeLocalAddr(t)
+	exprACLYAML := filepath.Join(dir, "expr_acl.yaml")
+	if err := os.WriteFile(exprACLYAML, []byte(fmt.Sprintf(`listen: :443
+auth:
+  type: http
+  http:
+    url: http://%s/auth
+trafficStats:
+  listen: %s
+  secret: good_secret
+outbounds:
+  - name: shell-egress
+    type: socks5
+    socks5:
+      addr: 127.0.0.1:10809
+      username: sh_u
+      password: sh_p
+acl:
+  rules:
+    - direct(all)
+`, authAddr13, mock.Addr())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engExprACL, _ := NewEngine(core.AttachOptions{
+		ConfigPath: exprACLYAML,
+		EgressProxy: &core.EgressEndpoint{
+			Host: "127.0.0.1", Port: 10809, Username: "sh_u", Password: "sh_p",
+		},
+	}, core.NewTrafficHook(core.NewUserManager(500)))
+	if err := engExprACL.Start(); err == nil || !strings.Contains(err.Error(), "acl.rules") {
+		t.Fatalf("expected Hysteria v2.14+ acl.rules to refuse static egress verification, got %v", err)
+	}
 }
 
 func TestMarshalHysteriaConfigIRAndSafeACLPreservingInjection(t *testing.T) {
@@ -759,13 +794,20 @@ func TestMarshalHysteriaConfigIRAndSafeACLPreservingInjection(t *testing.T) {
 		}
 	}
 
-	// H-04: External acl.file MUST refuse automatic overwrite!
+	// H-04: External acl.file and v2.14+ acl.rulesFile MUST refuse automatic overwrite!
 	base["acl"] = map[string]any{"file": "/etc/hysteria/acl.txt"}
 	fileACLBytes, _ := json.Marshal(base)
 	if _, err := injectEgressAndMetaIntoJSONConfig(fileACLBytes, "http://127.0.0.1:19999/auth", &core.EgressEndpoint{
 		Host: "127.0.0.1", Port: 10809,
 	}, core.HY2Tuning{}); err == nil || !strings.Contains(err.Error(), "acl.file") {
 		t.Fatalf("expected error refusing to clobber external acl.file, got %v", err)
+	}
+	base["acl"] = map[string]any{"rulesFile": "/etc/hysteria/rules.acl"}
+	rulesFileBytes, _ := json.Marshal(base)
+	if _, err := injectEgressAndMetaIntoJSONConfig(rulesFileBytes, "http://127.0.0.1:19999/auth", &core.EgressEndpoint{
+		Host: "127.0.0.1", Port: 10809,
+	}, core.HY2Tuning{}); err == nil || !strings.Contains(err.Error(), "acl.rulesFile") {
+		t.Fatalf("expected error refusing to clobber v2.14+ acl.rulesFile, got %v", err)
 	}
 }
 
@@ -1051,6 +1093,18 @@ trafficStats:
 
 	if ok, id := checkAuth("old-uuid-301"); !ok || id != "301" {
 		t.Fatalf("initial auth = (%v, %q), want (true, \"301\")", ok, id)
+	}
+
+	// Display-Name-only update (same UUID/Password) MUST NOT kick active Hysteria2 sessions.
+	uRenamed := panelapi.User{ID: 301, UUID: "old-uuid-301", Name: "alice-renamed"}
+	if err := mgr.ApplyEngine(eng, []panelapi.User{uRenamed}); err != nil {
+		t.Fatal(err)
+	}
+	mock.mu.Lock()
+	kicksAfterRename := len(mock.kicked)
+	mock.mu.Unlock()
+	if kicksAfterRename != 0 {
+		t.Fatalf("display-name-only change must NOT kick active Hysteria2 session, got %d kicks", kicksAfterRename)
 	}
 
 	// Simulate transient POST /kick 500 during credential rotation (same ID 301, new UUID!).

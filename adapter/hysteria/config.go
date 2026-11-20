@@ -41,6 +41,7 @@ type hysteriaConfigMeta struct {
 	Outbounds   []parsedOutbound
 	ACLFile     string
 	ACLInline   []string
+	HasExprACL  bool // Hysteria v2.14+ acl.rules / acl.rulesFile
 	IsJSON      bool
 }
 
@@ -74,6 +75,10 @@ func (m hysteriaConfigMeta) HasVerifiedSocks5Egress(cfgPath, host string, port i
 			return false, fmt.Sprintf("socks5 outbound for %s has mismatched username/password credentials", wantAddr)
 		}
 		return false, fmt.Sprintf("no matching socks5 outbound found for %s", wantAddr)
+	}
+
+	if m.HasExprACL {
+		return false, fmt.Sprintf("config uses Hysteria v2.14+ acl.rules/acl.rulesFile which cannot be statically verified for socks5 outbound %q", matchedName)
 	}
 
 	if strings.TrimSpace(m.ACLFile) != "" {
@@ -285,8 +290,10 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 				} `json:"socks5"`
 			} `json:"outbounds"`
 			ACL struct {
-				File   string   `json:"file"`
-				Inline []string `json:"inline"`
+				File      string   `json:"file"`
+				Inline    []string `json:"inline"`
+				Rules     []any    `json:"rules"`
+				RulesFile string   `json:"rulesFile"`
 			} `json:"acl"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
@@ -297,6 +304,9 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 		meta.StatsListen = normalizeDialAddr(root.TrafficStats.Listen)
 		meta.StatsSecret = strings.TrimSpace(root.TrafficStats.Secret)
 		meta.ACLFile = strings.TrimSpace(root.ACL.File)
+		if len(root.ACL.Rules) > 0 || strings.TrimSpace(root.ACL.RulesFile) != "" {
+			meta.HasExprACL = true
+		}
 		for _, rule := range root.ACL.Inline {
 			if r := strings.TrimSpace(rule); r != "" {
 				meta.ACLInline = append(meta.ACLInline, r)
@@ -375,6 +385,10 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 				}
 				continue
 			}
+			if parentPath == "acl.rules" {
+				meta.HasExprACL = true
+				continue
+			}
 			if parentPath == "outbounds" {
 				meta.Outbounds = append(meta.Outbounds, parsedOutbound{})
 			}
@@ -420,6 +434,12 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 			meta.ACLFile = val
 		case "acl.inline":
 			meta.ACLInline = append(meta.ACLInline, parseYAMLFlowList(val)...)
+		case "acl.rulesfile":
+			meta.HasExprACL = true
+		case "acl.rules":
+			if len(parseYAMLFlowList(val)) > 0 {
+				meta.HasExprACL = true
+			}
 		case "outbounds.name":
 			if len(meta.Outbounds) > 0 {
 				meta.Outbounds[len(meta.Outbounds)-1].Name = val
@@ -621,6 +641,12 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 		if aclObj != nil {
 			if filePath, _ := aclObj["file"].(string); strings.TrimSpace(filePath) != "" {
 				return nil, fmt.Errorf("hysteria config uses external acl.file %q; refusing to overwrite existing ACL automatically — configure %s(%s) manually", filePath, egressOutboundName, "all")
+			}
+			if rulesFile, _ := aclObj["rulesFile"].(string); strings.TrimSpace(rulesFile) != "" {
+				return nil, fmt.Errorf("hysteria config uses Hysteria v2.14+ acl.rulesFile %q; refusing to overwrite existing ACL automatically — configure outbound %s manually", rulesFile, egressOutboundName)
+			}
+			if rawRules, ok := aclObj["rules"].([]any); ok && len(rawRules) > 0 {
+				return nil, fmt.Errorf("hysteria config uses Hysteria v2.14+ acl.rules; refusing to overwrite existing ACL automatically — configure outbound %s manually", egressOutboundName)
 			}
 		} else {
 			aclObj = map[string]any{}

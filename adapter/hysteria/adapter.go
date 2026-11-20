@@ -373,8 +373,11 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 			idStr := strconv.Itoa(u.ID)
 			if newUser, stillActive := activeUsers[idStr]; stillActive {
 				// H-01: Credential rotation (same panel ID, changed UUID/password).
-				// Must kick old sessions AND keep the pending kick across retries,
-				// without locking out the user's new credentials.
+				// Ignore display-Name-only edits because Hysteria 2 authenticates
+				// strictly by UUID/Password, avoiding unnecessary disconnects.
+				if u.UUID == newUser.UUID && u.Password == newUser.Password {
+					continue
+				}
 				if _, dup := seenRotated[idStr]; !dup {
 					seenRotated[idStr] = struct{}{}
 					rotatedIDs = append(rotatedIDs, idStr)

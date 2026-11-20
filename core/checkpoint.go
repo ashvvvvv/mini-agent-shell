@@ -57,7 +57,9 @@ func (c *TrafficCheckpoint) Load(hook *TrafficHook) (int, error) {
 	if err := json.Unmarshal(data, &payload); err != nil {
 		// Preserve the corrupted file before returning so later Saves do not
 		// silently destroy forensic/recovery evidence.
-		_ = os.Rename(c.path, c.path+".corrupt")
+		if rbErr := os.Rename(c.path, c.path+".corrupt"); rbErr != nil {
+			return 0, fmt.Errorf("parse traffic checkpoint %q (and failed to back up to %s.corrupt: %v): %w", c.path, c.path, rbErr, err)
+		}
 		return 0, fmt.Errorf("parse traffic checkpoint %q (backed up to %s.corrupt): %w", c.path, c.path, err)
 	}
 	restored := 0
