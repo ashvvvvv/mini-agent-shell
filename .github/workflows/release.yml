@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Code (vet, race tests, pure stdlib, zero net/http)
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          ext_deps="$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./cmd/mini-agent-shell | grep -v '^mini-agent-shell' || true)"
+          if [ -n "$ext_deps" ]; then
+            echo "Forbidden external dependencies found: $ext_deps"
+            exit 1
+          fi
+          if go list -deps ./cmd/mini-agent-shell | grep -qx 'net/http'; then
+            echo "Forbidden net/http import detected"
+            exit 1
+          fi
+
+      - name: Build Linux amd64 and arm64 static binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/mini-agent-shell-linux-amd64 ./cmd/mini-agent-shell
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/mini-agent-shell-linux-arm64 ./cmd/mini-agent-shell
+          (cd dist && sha256sum mini-agent-shell-linux-amd64 mini-agent-shell-linux-arm64 > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/mini-agent-shell-linux-amd64 dist/mini-agent-shell-linux-arm64 dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" \
+              dist/mini-agent-shell-linux-amd64 \
+              dist/mini-agent-shell-linux-arm64 \
+              dist/SHA256SUMS.txt \
+              --title "mini-agent-shell ${TAG}" \
+              --generate-notes
+          fi
