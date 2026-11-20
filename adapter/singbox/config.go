@@ -30,9 +30,7 @@ type inboundMeta struct {
 }
 
 type parsedConfigMeta struct {
-	Inbounds    []inboundMeta
-	ClashAPI    string
-	ClashSecret string
+	Inbounds []inboundMeta
 }
 
 // MarshalConfigIR renders a core-agnostic ConfigIR into an official sing-box
@@ -302,16 +300,6 @@ func parseSingboxConfig(raw []byte) (map[string]any, parsedConfigMeta, error) {
 	}
 
 	meta := parsedConfigMeta{}
-	if exp, ok := cfg["experimental"].(map[string]any); ok {
-		if clash, ok := exp["clash_api"].(map[string]any); ok {
-			if ctrl, ok := clash["external_controller"].(string); ok {
-				meta.ClashAPI = strings.TrimSpace(ctrl)
-			}
-			if sec, ok := clash["secret"].(string); ok {
-				meta.ClashSecret = strings.TrimSpace(sec)
-			}
-		}
-	}
 
 	rawInbounds, _ := cfg["inbounds"].([]any)
 	for i, item := range rawInbounds {
@@ -600,26 +588,64 @@ func injectEgressIntoConfig(cfg map[string]any, ep *core.EgressEndpoint, managed
 	}
 	existingRules, _ := route["rules"].([]any)
 
-	// Preserve leading pre-routing action rules (sniff / resolve / hijack-dns).
-	insertIdx := 0
-	for insertIdx < len(existingRules) {
-		m, ok := existingRules[insertIdx].(map[string]any)
-		if !ok {
-			break
-		}
-		action := strings.ToLower(strings.TrimSpace(stringField(m, "action")))
-		if action == "sniff" || action == "resolve" || action == "hijack-dns" {
-			insertIdx++
-			continue
-		}
-		break
-	}
+	// Preserve ALL pre-routing & security deny rules (sniff / resolve / hijack-dns /
+	// non-catch-all reject / block) strictly BEFORE our injected egress rules so
+	// egress takeover can NEVER bypass existing private-IP or ACL blocks (H-02).
+	insertIdx := findEgressRuleInsertIndex(existingRules)
 
 	merged := make([]any, 0, len(existingRules)+len(newRules))
 	merged = append(merged, existingRules[:insertIdx]...)
 	merged = append(merged, newRules...)
 	merged = append(merged, existingRules[insertIdx:]...)
 	route["rules"] = merged
+}
+
+// findEgressRuleInsertIndex returns the safe insertion position inside existing
+// route.rules so that every security deny rule (action="reject" / outbound="block"
+// with explicit matchers) and pre-routing rule (sniff / resolve / hijack-dns)
+// retains higher priority than injected egress rules, while an unconditional
+// catch-all final `{"action": "reject"}` rule stays AFTER our egress rules.
+func findEgressRuleInsertIndex(existingRules []any) int {
+	insertIdx := 0
+	for i, item := range existingRules {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		action := strings.ToLower(strings.TrimSpace(stringField(m, "action")))
+		outbound := strings.ToLower(strings.TrimSpace(stringField(m, "outbound")))
+		// Pre-routing actions (sniff / resolve / hijack-dns) are non-terminal
+		// or DNS-only and always precede egress routing rules.
+		if action == "sniff" || action == "resolve" || action == "hijack-dns" {
+			insertIdx = i + 1
+			continue
+		}
+		// Stop before an unconditional terminal catch-all rule (e.g. `{"action": "reject"}`
+		// or `{"outbound": "direct"}` with no matchers).
+		if isCatchAllRule(m) {
+			break
+		}
+		// Keep every conditional security deny rule (ip_is_private, ip_cidr, domain, etc.)
+		// strictly ahead of injected egress rules.
+		if action == "reject" || outbound == "block" {
+			insertIdx = i + 1
+		}
+	}
+	return insertIdx
+}
+
+// isCatchAllRule reports whether a route rule has no match conditions (only
+// action/outbound/method/no_drop fields), e.g. a final `{"action": "reject"}` rule.
+func isCatchAllRule(m map[string]any) bool {
+	for k := range m {
+		switch k {
+		case "action", "outbound", "method", "no_drop", "type":
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func buildSocksOutbound(tag, host string, port int, user, pass string) map[string]any {

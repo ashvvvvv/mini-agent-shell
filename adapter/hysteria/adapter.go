@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,7 +52,9 @@ func (Driver) Capabilities() core.BuildCapabilities {
 		Mode:             "sidecar",
 		Hysteria2Inbound: true,
 		DirectOutbound:   true,
-		UserRateLimit:    true,
+		// Standalone Hysteria 2 enforces bandwidth at node/client-CC level rather
+		// than per-UUID SOCKS5 egress passthrough (use -core singbox for per-UUID HY2 limits).
+		UserRateLimit: false,
 	}
 }
 
@@ -65,10 +68,10 @@ func (Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core.E
 
 // Engine connects an official Hysteria 2 binary to mini-agent-shell with zero
 // config reloads on user changes:
-//   - Real-time HTTP auth callback (`auth.type: http`) backed by live UserManager
-//   - Instant kick (`POST /kick`) whenever a panel user is revoked
-//   - Monotonic per-user stats (`GET /traffic`) with baseline seeding & restart safety
-//   - Optional local SOCKS5 egress routing for node rate limiting & chained upstream
+//   - Strict credential-only HTTP auth callback (`auth.type: http`)
+//   - Persistent retryable kick queue (`POST /kick`) for revoked users
+//   - Verified mandatory `trafficStats` API (`GET /traffic`) with baseline seeding
+//   - Safe ACL-preserving SOCKS5 egress injection for managed JSON configs
 type Engine struct {
 	opts       core.AttachOptions
 	inboundTag string
@@ -79,6 +82,7 @@ type Engine struct {
 	statsAddr   string
 	statsSecret string
 	authSrv     *authServer
+	pendingKick map[string]struct{}
 	managedCmd  *exec.Cmd
 }
 
@@ -90,10 +94,11 @@ func NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (*Engine, error)
 		tag = defaultInboundTag
 	}
 	return &Engine{
-		opts:       opts,
-		inboundTag: tag,
-		hook:       hook,
-		tracker:    NewMetricsTracker(),
+		opts:        opts,
+		inboundTag:  tag,
+		hook:        hook,
+		tracker:     NewMetricsTracker(),
+		pendingKick: make(map[string]struct{}),
 	}, nil
 }
 
@@ -111,8 +116,12 @@ func (e *Engine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	// 1. Inspect optional -config (JSON or YAML; falls back to common paths in
-	//    Attach Mode if present) to auto-detect auth.http.url & trafficStats.
+	// Reject unsupported per-UUID egress passthrough early instead of silently ignoring it (M-03).
+	if e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough {
+		return fmt.Errorf("standalone hysteria adapter does not support -egress-user-passthrough (use -core singbox for per-UUID Hysteria 2 egress passthrough, or omit -egress-user-passthrough for native Hysteria 2 auth/stats/kick)")
+	}
+
+	// 1. Inspect -config (JSON or YAML; falls back to common paths in Attach Mode).
 	cfgPath := strings.TrimSpace(e.opts.ConfigPath)
 	if cfgPath == "" {
 		for _, candidate := range []string{"/etc/hysteria/config.yaml", "/etc/hysteria/config.json"} {
@@ -138,7 +147,40 @@ func (e *Engine) Start() error {
 		rawCfg = data
 	}
 
-	authListen := strings.TrimSpace(os.Getenv("HYSTERIA_AUTH_LISTEN"))
+	managedExec := strings.TrimSpace(e.opts.ExecStart) != ""
+	canRewriteJSON := managedExec && meta.IsJSON && cfgPath != ""
+
+	// 2. Verify host config actually delegates auth to HTTP callback unless we
+	//    are about to rewrite a managed JSON config before launching hysteria (H-03).
+	if !canRewriteJSON {
+		if cfgPath == "" {
+			if strings.TrimSpace(e.opts.APIAddr) == "" {
+				return fmt.Errorf("hysteria attach mode requires -config <path> (or explicit -core-api with HYSTERIA_AUTH_LISTEN/HYSTERIA_API_SECRET)")
+			}
+		} else {
+			if meta.AuthType != "http" || meta.AuthURL == "" {
+				return fmt.Errorf("hysteria config %q has auth.type=%q (url=%q); attach mode requires auth.type=http pointing to mini-agent-shell's auth callback so panel auth & revocation are actually enforced", cfgPath, meta.AuthType, meta.AuthURL)
+			}
+		}
+		if managedExec && !meta.IsJSON && (e.opts.EgressProxy != nil || e.opts.HY2Tuning.Enabled) {
+			return fmt.Errorf("hysteria -exec-start with -node-rate-mbps/-upstream/-hy2-* auto-injection requires a JSON config (generate one via `xboard-generate-config --core hysteria`), got non-JSON config %q", cfgPath)
+		}
+	}
+
+	// Verify egress proxy is actually wired into hysteria instead of silently ignoring it (M-04).
+	if e.opts.EgressProxy != nil && !canRewriteJSON {
+		if !meta.HasSocks5Addr(e.opts.EgressProxy.Host, e.opts.EgressProxy.Port) {
+			return fmt.Errorf("hysteria attach mode cannot hot-inject local socks5 egress %s:%d into externally managed config %q; either configure an explicit matching socks5 outbound + ACL with fixed -egress-listen, or launch a JSON config via -exec-start",
+				e.opts.EgressProxy.Host, e.opts.EgressProxy.Port, cfgPath)
+		}
+	}
+
+	envAuthListen := strings.TrimSpace(os.Getenv("HYSTERIA_AUTH_LISTEN"))
+	if !canRewriteJSON && envAuthListen != "" && meta.AuthListen != "" && !strings.HasSuffix(meta.AuthListen, ":0") && normalizeDialAddr(envAuthListen) != normalizeDialAddr(meta.AuthListen) {
+		return fmt.Errorf("HYSTERIA_AUTH_LISTEN (%q) does not match auth.http.url listen address (%q) in %q", envAuthListen, meta.AuthListen, cfgPath)
+	}
+
+	authListen := envAuthListen
 	if authListen == "" {
 		authListen = meta.AuthListen
 	}
@@ -162,7 +204,7 @@ func (e *Engine) Start() error {
 		statsSecret = meta.StatsSecret
 	}
 
-	// 2. Start pure-stdlib HTTP auth callback server before launching managed hysteria.
+	// 3. Start pure-stdlib HTTP auth callback server before launching managed hysteria.
 	authSrv, err := startAuthServer(authListen, authPath, e.hook)
 	if err != nil {
 		return err
@@ -170,46 +212,62 @@ func (e *Engine) Start() error {
 	e.authSrv = authSrv
 	e.statsAddr = statsAddr
 	e.statsSecret = statsSecret
-	log.Printf("hysteria auth callback listening on %s (trafficStats=%s)", authSrv.URL(), statsAddr)
 
-	// 3. When launching a managed JSON config via -exec-start, inject egress
-	//    SOCKS5 outbound + ACL, HY2Tuning, and resolved auth callback URL.
-	if strings.TrimSpace(e.opts.ExecStart) != "" {
-		if meta.IsJSON && cfgPath != "" && (e.opts.EgressProxy != nil || e.opts.HY2Tuning.Enabled || meta.AuthURL != authSrv.URL()) {
+	cleanupOnErr := func() {
+		_ = authSrv.Close()
+		e.authSrv = nil
+		if e.managedCmd != nil && e.managedCmd.Process != nil {
+			_ = e.managedCmd.Process.Kill()
+			_, _ = e.managedCmd.Process.Wait()
+			e.managedCmd = nil
+		}
+	}
+
+	// 4. When launching a managed JSON config via -exec-start, safely merge
+	//    egress SOCKS5 outbound + ACL (preserving reject rules), HY2Tuning, and auth URL.
+	if managedExec {
+		if canRewriteJSON && (e.opts.EgressProxy != nil || e.opts.HY2Tuning.Enabled || meta.AuthURL != authSrv.URL()) {
 			updated, err := injectEgressAndMetaIntoJSONConfig(rawCfg, authSrv.URL(), e.opts.EgressProxy, e.opts.HY2Tuning)
 			if err != nil {
-				_ = authSrv.Close()
+				cleanupOnErr()
 				return err
 			}
 			if err := writeAtomicFile(cfgPath, updated); err != nil {
-				_ = authSrv.Close()
+				cleanupOnErr()
 				return fmt.Errorf("update hysteria json config %q: %w", cfgPath, err)
 			}
 		}
 		if err := e.launchExecStart(); err != nil {
-			_ = authSrv.Close()
+			cleanupOnErr()
 			return fmt.Errorf("launch hysteria via -exec-start: %w", err)
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			_, err := fetchTraffic(ctx, e.statsAddr, e.statsSecret)
-			cancel()
-			if err == nil {
-				break
-			}
+	}
+
+	// 5. Mandatory verification & baseline seeding of Hysteria 2 trafficStats API (H-05).
+	//    Never claim attach succeeded if billing/kick API is unreachable or unauthorized.
+	var initial map[string][2]int64
+	var probeErr error
+	attempts := 1
+	if managedExec {
+		attempts = 25 // up to ~5s startup grace for newly launched managed process
+	}
+	for i := 0; i < attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		initial, probeErr = fetchTraffic(ctx, e.statsAddr, e.statsSecret)
+		cancel()
+		if probeErr == nil {
+			break
+		}
+		if i+1 < attempts {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-
-	// 4. Seed baseline traffic counters so historical bytes accumulated before
-	//    attach are not double-billed.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	if initial, err := fetchTraffic(ctx, e.statsAddr, e.statsSecret); err == nil {
-		e.tracker.Seed(initial)
+	if probeErr != nil {
+		cleanupOnErr()
+		return fmt.Errorf("hysteria trafficStats API at %s failed health/auth check (verify trafficStats.listen and trafficStats.secret): %w", e.statsAddr, probeErr)
 	}
-	cancel()
-
+	e.tracker.Seed(initial)
+	log.Printf("hysteria attached: auth callback=%s trafficStats=%s", authSrv.URL(), statsAddr)
 	return nil
 }
 
@@ -224,7 +282,7 @@ func (e *Engine) Close() error {
 	if authSrv != nil {
 		_ = authSrv.Close()
 	}
-	// In Attach Mode (managedCmd == nil), leave host systemd hysteria-server running!
+	// In Attach Mode (managedCmd == nil), leave host systemd hysteria-server running.
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
@@ -238,7 +296,7 @@ func (e *Engine) InboundTags() []string {
 
 // ApplyUsersByInbound never restarts or rewrites hysteria config: new users and
 // speed updates are served live by the HTTP auth callback, and removed users
-// are disconnected immediately via Hysteria 2's native `POST /kick` API.
+// are added to a persistent pendingKick set retried until `POST /kick` succeeds (H-01).
 func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
 	next := usersByInbound[e.inboundTag]
 	old := oldByInbound[e.inboundTag]
@@ -267,8 +325,12 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 
 	e.mu.Lock()
 	authSrv := e.authSrv
-	statsAddr := e.statsAddr
-	statsSecret := e.statsSecret
+	for _, id := range removedIDs {
+		e.pendingKick[id] = struct{}{}
+	}
+	for _, id := range activeIDs {
+		delete(e.pendingKick, id)
+	}
 	e.mu.Unlock()
 
 	// Mark removed users revoked BEFORE POST /kick so auto-reconnecting clients
@@ -276,21 +338,18 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 	if authSrv != nil {
 		authSrv.setRevoked(removedIDs, activeIDs)
 	}
-	if len(removedIDs) == 0 {
-		return nil
-	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := kickUsers(ctx, statsAddr, statsSecret, removedIDs); err != nil {
-		log.Printf("hysteria kick removed users %v warning: %v", removedIDs, err)
-	}
+	e.flushPendingKicks(ctx)
 	return nil
 }
 
 // PollStats pulls per-user cumulative counters via Hysteria 2's `GET /traffic`
-// API and feeds monotonic deltas into TrafficHook.
+// API, feeds monotonic deltas into TrafficHook, and retries any pending kicks.
 func (e *Engine) PollStats(ctx context.Context) error {
+	e.flushPendingKicks(ctx)
+
 	e.mu.Lock()
 	statsAddr := e.statsAddr
 	statsSecret := e.statsSecret
@@ -304,6 +363,35 @@ func (e *Engine) PollStats(ctx context.Context) error {
 	}
 	e.tracker.Apply(current, e.hook, e.inboundTag)
 	return nil
+}
+
+// flushPendingKicks retries POST /kick for all users still in pendingKick and
+// removes IDs ONLY after the management API returns HTTP 2xx (H-01).
+func (e *Engine) flushPendingKicks(ctx context.Context) {
+	e.mu.Lock()
+	if len(e.pendingKick) == 0 || e.statsAddr == "" {
+		e.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(e.pendingKick))
+	for id := range e.pendingKick {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	statsAddr := e.statsAddr
+	statsSecret := e.statsSecret
+	e.mu.Unlock()
+
+	if err := kickUsers(ctx, statsAddr, statsSecret, ids); err != nil {
+		log.Printf("hysteria kick pending users %v failed (will retry on next cycle): %v", ids, err)
+		return
+	}
+
+	e.mu.Lock()
+	for _, id := range ids {
+		delete(e.pendingKick, id)
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) launchExecStart() error {

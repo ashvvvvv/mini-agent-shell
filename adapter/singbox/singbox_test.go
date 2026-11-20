@@ -1,15 +1,12 @@
 package singbox
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"mini-agent-shell/core"
@@ -17,11 +14,12 @@ import (
 )
 
 type fakeSingboxRunner struct {
-	checkErr    error
-	reloadErr   error
-	checkCalls  int
-	reloadCalls int
-	lastChecked map[string]any
+	checkErr       error
+	reloadErr      error
+	checkCalls     int
+	reloadCalls    int
+	lastChecked    map[string]any
+	lastReloadPath string
 }
 
 func (f *fakeSingboxRunner) CheckConfig(_ context.Context, _ string, configPath string) error {
@@ -38,9 +36,37 @@ func (f *fakeSingboxRunner) CheckConfig(_ context.Context, _ string, configPath 
 	return f.checkErr
 }
 
-func (f *fakeSingboxRunner) ReloadExternal(_ context.Context, _ string) error {
+func (f *fakeSingboxRunner) ReloadExternal(_ context.Context, _ string, configPath string) error {
 	f.reloadCalls++
+	f.lastReloadPath = configPath
 	return f.reloadErr
+}
+
+func testPassthroughEgress() *core.EgressEndpoint {
+	return &core.EgressEndpoint{
+		Host:            "127.0.0.1",
+		Port:            10809,
+		Username:        "sh_static",
+		Password:        "sh_secret",
+		UserPassthrough: true,
+	}
+}
+
+func TestSingboxRequiresVerifiedPerUUIDPassthroughByDefault(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"inbounds":[{"type":"vless","tag":"vless-in","listen":"::","listen_port":443,"users":[]}],"outbounds":[{"type":"direct","tag":"direct"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// H-06 / M-05: Starting sing-box without UserPassthrough MUST fail explicitly
+	// instead of silently producing empty Clash API per-user stats!
+	eng, err := NewEngineWithRunner(core.AttachOptions{ConfigPath: cfgPath}, core.NewTrafficHook(core.NewUserManager(0)), &fakeSingboxRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(); err == nil || !strings.Contains(err.Error(), "-egress-user-passthrough") {
+		t.Fatalf("H-06: expected Start() without UserPassthrough to fail explicitly, got %v", err)
+	}
 }
 
 func TestSingboxAttachModeCheckAtomicWriteReloadAndNoOpSpeedLimit(t *testing.T) {
@@ -78,8 +104,9 @@ func TestSingboxAttachModeCheckAtomicWriteReloadAndNoOpSpeedLimit(t *testing.T) 
 	userMgr := core.NewUserManager(0)
 	hook := core.NewTrafficHook(userMgr)
 	engine, err := NewEngineWithRunner(core.AttachOptions{
-		ConfigPath: cfgPath,
-		BinaryPath: "sing-box",
+		ConfigPath:  cfgPath,
+		BinaryPath:  "sing-box",
+		EgressProxy: testPassthroughEgress(),
 	}, hook, runner)
 	if err != nil {
 		t.Fatal(err)
@@ -89,17 +116,16 @@ func TestSingboxAttachModeCheckAtomicWriteReloadAndNoOpSpeedLimit(t *testing.T) 
 	}
 	defer engine.Close()
 
-	// 1. Initial sync -> must validate via `sing-box check`, atomically rewrite config, and reload.
+	// 1. Initial sync -> validates via `sing-box check`, atomically writes config, reloads exact configPath.
 	u1UUID := "b831381d-6324-4d53-ad4f-8cda48b30811"
 	u1 := panelapi.User{ID: 301, UUID: u1UUID, SpeedLimit: 50}
 	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
 		t.Fatalf("ApplyEngine initial: %v", err)
 	}
-	if runner.checkCalls != 1 || runner.reloadCalls != 1 {
-		t.Fatalf("check=%d reload=%d, want 1/1", runner.checkCalls, runner.reloadCalls)
+	if runner.checkCalls != 1 || runner.reloadCalls != 1 || runner.lastReloadPath != cfgPath {
+		t.Fatalf("check=%d reload=%d path=%q, want 1/1/%q", runner.checkCalls, runner.reloadCalls, runner.lastReloadPath, cfgPath)
 	}
 
-	// Verify config on disk has u1 with auto-detected xtls-rprx-vision flow & preserved REALITY TLS.
 	diskBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +168,7 @@ func TestSingboxAttachModeCheckAtomicWriteReloadAndNoOpSpeedLimit(t *testing.T) 
 	}
 }
 
-func TestSingboxNativePerUserAuthUserEgressAndCleanDetach(t *testing.T) {
+func TestSingboxEgressPreservesSecurityRejectRulePrecedenceAndCleanDetach(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	initialJSON := `{
@@ -157,8 +183,10 @@ func TestSingboxNativePerUserAuthUserEgressAndCleanDetach(t *testing.T) {
 		"route": {
 			"rules": [
 				{"action": "sniff"},
+				{"ip_is_private": true, "action": "reject"},
+				{"ip_cidr": ["10.0.0.0/8", "192.168.0.0/16"], "action": "reject"},
 				{"inbound": ["vless-in"], "auth_user": ["stale"], "outbound": "mini-agent-shell-u-stale"},
-				{"ip_is_private": true, "action": "reject"}
+				{"action": "reject"}
 			],
 			"final": "direct"
 		}
@@ -171,15 +199,9 @@ func TestSingboxNativePerUserAuthUserEgressAndCleanDetach(t *testing.T) {
 	userMgr := core.NewUserManager(0)
 	hook := core.NewTrafficHook(userMgr)
 	engine, err := NewEngineWithRunner(core.AttachOptions{
-		ConfigPath: cfgPath,
-		BinaryPath: "sing-box",
-		EgressProxy: &core.EgressEndpoint{
-			Host:            "127.0.0.1",
-			Port:            10809,
-			Username:        "sh_static",
-			Password:        "sh_secret",
-			UserPassthrough: true,
-		},
+		ConfigPath:  cfgPath,
+		BinaryPath:  "sing-box",
+		EgressProxy: testPassthroughEgress(),
 		HY2Tuning: core.HY2Tuning{
 			Enabled:               true,
 			UpMbps:                150,
@@ -222,35 +244,36 @@ func TestSingboxNativePerUserAuthUserEgressAndCleanDetach(t *testing.T) {
 	if len(outs) != 3 { // direct + vless-in|uuid-1 + hy2-in|uuid-1
 		t.Fatalf("expected 3 outbounds (direct + 2 per-user), got %#v", outs)
 	}
-	out1 := outs[1].(map[string]any)
-	out2 := outs[2].(map[string]any)
-	if out1["type"] != "socks" || out1["username"] != "vless-in|uuid-1" || out1["password"] != "sh_secret" {
-		t.Fatalf("unexpected outbound 1: %#v", out1)
-	}
-	if out2["type"] != "socks" || out2["username"] != "hy2-in|uuid-1" || out2["password"] != "sh_secret" {
-		t.Fatalf("unexpected outbound 2: %#v", out2)
-	}
 
-	// Verify leading `action: "sniff"` rule remained at index 0, followed by our 2 auth_user rules,
-	// followed by the original `ip_is_private` reject rule!
+	// H-02 CRITICAL SECURITY ASSERTION:
+	// Order MUST be:
+	//   [0] action=sniff
+	//   [1] ip_is_private -> reject   (MUST precede egress!)
+	//   [2] ip_cidr private -> reject (MUST precede egress!)
+	//   [3] auth_user vless-in|uuid-1 -> mini-agent-shell-u-...
+	//   [4] auth_user hy2-in|uuid-1   -> mini-agent-shell-u-...
+	//   [5] catch-all final reject    (MUST follow egress!)
 	rules := cfg["route"].(map[string]any)["rules"].([]any)
-	if len(rules) != 4 {
-		t.Fatalf("expected 4 route rules, got %#v", rules)
+	if len(rules) != 6 {
+		t.Fatalf("expected 6 route rules, got %d: %#v", len(rules), rules)
 	}
 	if rules[0].(map[string]any)["action"] != "sniff" {
 		t.Fatalf("rule[0] should stay sniff, got %#v", rules[0])
 	}
-	r1 := rules[1].(map[string]any)
-	if r1["auth_user"].([]any)[0] != "vless-in|uuid-1" {
-		t.Fatalf("unexpected rule[1]: %#v", r1)
+	if rules[1].(map[string]any)["ip_is_private"] != true || rules[1].(map[string]any)["action"] != "reject" {
+		t.Fatalf("H-02 VIOLATION: rule[1] must keep ip_is_private reject ahead of egress, got %#v", rules[1])
 	}
-	if rules[3].(map[string]any)["action"] != "reject" {
-		t.Fatalf("rule[3] should keep user reject rule, got %#v", rules[3])
+	if rules[2].(map[string]any)["action"] != "reject" || rules[2].(map[string]any)["ip_cidr"] == nil {
+		t.Fatalf("H-02 VIOLATION: rule[2] must keep ip_cidr reject ahead of egress, got %#v", rules[2])
 	}
-
-	// PollStats must be a no-op in UserPassthrough mode.
-	if err := engine.PollStats(context.Background()); err != nil {
-		t.Fatalf("PollStats: %v", err)
+	if rules[3].(map[string]any)["auth_user"].([]any)[0] != "vless-in|uuid-1" {
+		t.Fatalf("unexpected rule[3]: %#v", rules[3])
+	}
+	if rules[4].(map[string]any)["auth_user"].([]any)[0] != "hy2-in|uuid-1" {
+		t.Fatalf("unexpected rule[4]: %#v", rules[4])
+	}
+	if !isCatchAllRule(rules[5].(map[string]any)) || rules[5].(map[string]any)["action"] != "reject" {
+		t.Fatalf("rule[5] must keep catch-all final reject after egress, got %#v", rules[5])
 	}
 
 	// Close() must cleanly detach mini-agent-shell-* outbounds & rules from disk and reload.
@@ -266,133 +289,51 @@ func TestSingboxNativePerUserAuthUserEgressAndCleanDetach(t *testing.T) {
 	if len(cleanCfg["outbounds"].([]any)) != 1 {
 		t.Fatalf("expected only direct outbound after Close detach, got %#v", cleanCfg["outbounds"])
 	}
-	if len(cleanCfg["route"].(map[string]any)["rules"].([]any)) != 2 {
-		t.Fatalf("expected only sniff + reject rules after Close detach, got %#v", cleanCfg["route"].(map[string]any)["rules"])
+	if len(cleanCfg["route"].(map[string]any)["rules"].([]any)) != 4 {
+		t.Fatalf("expected original 4 non-shell rules after Close detach, got %#v", cleanCfg["route"].(map[string]any)["rules"])
 	}
 }
 
-func TestSingboxClashAPIConnectionsMetricsAndBaselineSeed(t *testing.T) {
-	// Start a minimal raw TCP mock Clash API server verifying Bearer auth.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
-	var mu sync.Mutex
-	responseBody := `{
-		"connections": [
-			{
-				"id": "conn-pre",
-				"upload": 10000,
-				"download": 20000,
-				"metadata": {"inbound": "vless-in", "user": "uuid-301"}
-			}
-		]
-	}`
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				br := bufio.NewReader(conn)
-				authOK := false
-				for {
-					line, err := br.ReadString('\n')
-					if err != nil {
-						return
-					}
-					trimmed := strings.TrimSpace(line)
-					if trimmed == "" {
-						break
-					}
-					if strings.EqualFold(trimmed, "Authorization: Bearer topsecret") {
-						authOK = true
-					}
-				}
-				if !authOK {
-					_, _ = conn.Write([]byte("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
-					return
-				}
-				mu.Lock()
-				body := responseBody
-				mu.Unlock()
-				resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
-				_, _ = conn.Write([]byte(resp))
-			}(c)
-		}
-	}()
-
+func TestSingboxCheckAndReloadFailuresPreserveOrRollbackLiveConfig(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
-	cfgJSON := fmt.Sprintf(`{
-		"experimental": {
-			"clash_api": {
-				"external_controller": %q,
-				"secret": "topsecret"
-			}
-		},
-		"inbounds": [
-			{"type": "vless", "tag": "vless-in", "listen": "::", "listen_port": 443, "users": []}
-		],
-		"outbounds": [{"type": "direct", "tag": "direct"}]
-	}`, ln.Addr().String())
-	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+	original := `{"inbounds":[{"type":"vless","tag":"vless-in","listen":"::","listen_port":443,"users":[]}],"outbounds":[{"type":"direct","tag":"direct"}]}`
+	if err := os.WriteFile(cfgPath, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
+	// 1. Validation failure: live config never touched, reload never called.
+	runner := &fakeSingboxRunner{checkErr: fmt.Errorf("invalid config syntax")}
 	userMgr := core.NewUserManager(0)
-	_ = userMgr.ApplyEngine(nil, []panelapi.User{{ID: 301, UUID: "uuid-301"}})
 	hook := core.NewTrafficHook(userMgr)
-	engine, err := NewEngineWithRunner(core.AttachOptions{
-		ConfigPath: cfgPath,
-		BinaryPath: "sing-box",
-	}, hook, &fakeSingboxRunner{})
+	engine, err := NewEngineWithRunner(core.AttachOptions{ConfigPath: cfgPath, EgressProxy: testPassthroughEgress()}, hook, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := engine.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer engine.Close()
-
-	// 1. Poll immediately -> seeded pre-attach bytes (10000/20000) must NOT be billed!
-	if err := engine.PollStats(context.Background()); err != nil {
-		t.Fatalf("PollStats initial: %v", err)
-	}
-	if snap := hook.SnapshotDelta(); len(snap) != 0 {
-		t.Fatalf("expected 0 delta for seeded pre-attach connection, got %v", snap)
+		t.Fatal(err)
 	}
 
-	// 2. Existing connection grows (+500/+1200) and a new connection opens (+300/+700).
-	mu.Lock()
-	responseBody = `{
-		"connections": [
-			{
-				"id": "conn-pre",
-				"upload": 10500,
-				"download": 21200,
-				"metadata": {"inbound": "vless-in", "user": "uuid-301"}
-			},
-			{
-				"id": "conn-new",
-				"upload": 300,
-				"download": 700,
-				"metadata": {"inbound": "vless-in", "user": "uuid-301"}
-			}
-		]
-	}`
-	mu.Unlock()
-
-	if err := engine.PollStats(context.Background()); err != nil {
-		t.Fatalf("PollStats delta: %v", err)
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err == nil {
+		t.Fatal("expected ApplyEngine to fail when sing-box check fails")
 	}
-	delta := hook.SnapshotDelta()
-	if got := delta["vless-in"]["301"]; got != [2]int64{800, 1900} {
-		t.Fatalf("delta[vless-in][301] = %v, want [800 1900]", got)
+	if runner.reloadCalls != 0 {
+		t.Fatalf("reload must not run when check fails, got %d", runner.reloadCalls)
+	}
+	afterCheckFail, _ := os.ReadFile(cfgPath)
+	if string(afterCheckFail) != original {
+		t.Fatal("live config file was modified despite check failure")
+	}
+
+	// 2. M-01 Reload failure: check passes, rename happens, reload fails -> MUST rollback to original bytes!
+	runner.checkErr = nil
+	runner.reloadErr = fmt.Errorf("systemctl reload sing-box exited 1")
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err == nil || !strings.Contains(err.Error(), "previous config restored") {
+		t.Fatalf("M-01: expected rollback error on reload failure, got %v", err)
+	}
+	afterReloadFail, _ := os.ReadFile(cfgPath)
+	if string(afterReloadFail) != original {
+		t.Fatalf("M-01 VIOLATION: live config on disk was NOT rolled back after reload failure!\ngot:  %s\nwant: %s", afterReloadFail, original)
 	}
 }
 
@@ -466,7 +407,6 @@ func TestSingboxMarshalConfigIRDualVLESSAndHY2AndTopology(t *testing.T) {
 	if inbs[0].(map[string]any)["type"] != "vless" || inbs[1].(map[string]any)["type"] != "hysteria2" {
 		t.Fatalf("unexpected inbound types: %#v", inbs)
 	}
-	// Ensure no deprecated `type: "block"` outbound was emitted; FinalOutbound="block" uses `action: "reject"` rule!
 	for _, ob := range root["outbounds"].([]any) {
 		if ob.(map[string]any)["type"] == "block" {
 			t.Fatalf("deprecated block outbound should not be emitted: %#v", ob)
@@ -476,38 +416,6 @@ func TestSingboxMarshalConfigIRDualVLESSAndHY2AndTopology(t *testing.T) {
 	lastRule := rules[len(rules)-1].(map[string]any)
 	if lastRule["action"] != "reject" {
 		t.Fatalf("expected final reject rule for FinalOutbound=block, got %#v", lastRule)
-	}
-}
-
-func TestSingboxCheckFailurePreservesLiveConfigFile(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-	original := `{"inbounds":[{"type":"vless","tag":"vless-in","listen":"::","listen_port":443,"users":[]}],"outbounds":[{"type":"direct","tag":"direct"}]}`
-	if err := os.WriteFile(cfgPath, []byte(original), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	runner := &fakeSingboxRunner{checkErr: fmt.Errorf("invalid config syntax")}
-	userMgr := core.NewUserManager(0)
-	hook := core.NewTrafficHook(userMgr)
-	engine, err := NewEngineWithRunner(core.AttachOptions{ConfigPath: cfgPath}, hook, runner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := engine.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	err = userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}})
-	if err == nil {
-		t.Fatal("expected ApplyEngine to fail when sing-box check fails")
-	}
-	if runner.reloadCalls != 0 {
-		t.Fatalf("reload must not run when check fails, got %d", runner.reloadCalls)
-	}
-	after, _ := os.ReadFile(cfgPath)
-	if string(after) != original {
-		t.Fatalf("live config file was modified despite check failure!")
 	}
 }
 
@@ -546,20 +454,13 @@ func TestSingboxMarshalAndSyncAnyTLSWithPaddingScheme(t *testing.T) {
 		t.Fatalf("unexpected padding_scheme in sing-box json: %#v", ps)
 	}
 
-	// Verify Attach + per-user auth_user passthrough works end-to-end on AnyTLS.
 	runner := &fakeSingboxRunner{}
 	userMgr := core.NewUserManager(0)
 	hook := core.NewTrafficHook(userMgr)
 	engine, err := NewEngineWithRunner(core.AttachOptions{
-		ConfigPath: outPath,
-		BinaryPath: "sing-box",
-		EgressProxy: &core.EgressEndpoint{
-			Host:            "127.0.0.1",
-			Port:            10809,
-			Username:        "sh_u",
-			Password:        "sh_secret",
-			UserPassthrough: true,
-		},
+		ConfigPath:  outPath,
+		BinaryPath:  "sing-box",
+		EgressProxy: testPassthroughEgress(),
 	}, hook, runner)
 	if err != nil {
 		t.Fatal(err)

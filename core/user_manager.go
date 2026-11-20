@@ -46,7 +46,8 @@ type UserManager struct {
 	applyMu       sync.Mutex
 	mu            sync.Mutex
 	users         map[int]panelapi.User
-	bySecret      map[string]int
+	bySecret      map[string]int // identity lookup (ID / UUID / Password / Name) for trusted internal stats & loopback passthrough
+	byCredential  map[string]int // strict authentication lookup (real secret UUID / Password ONLY; never numeric ID or display Name)
 	byInbound     map[string]map[int]panelapi.User
 	nodeLimit     *limiterPair
 	limiters      map[int]*limiterPair
@@ -66,6 +67,7 @@ func NewUserManagerWithOptions(nodeMbps int, enableUserRateLimit bool) *UserMana
 	return &UserManager{
 		users:         make(map[int]panelapi.User),
 		bySecret:      make(map[string]int),
+		byCredential:  make(map[string]int),
 		byInbound:     make(map[string]map[int]panelapi.User),
 		nodeLimit:     nodeLim,
 		limiters:      make(map[int]*limiterPair),
@@ -101,6 +103,21 @@ func secretsFrom(users map[int]panelapi.User) map[string]int {
 	for id, u := range users {
 		out[strconv.Itoa(id)] = id
 		for _, secret := range []string{u.UUID, u.Password, u.Name} {
+			if secret != "" {
+				out[secret] = id
+			}
+		}
+	}
+	return out
+}
+
+// credentialsFrom indexes ONLY genuine secret credentials (UUID and Password)
+// for external client authentication. Predictable identifiers such as numeric
+// panel IDs or display Names are strictly excluded.
+func credentialsFrom(users map[int]panelapi.User) map[string]int {
+	out := make(map[string]int, len(users)*2)
+	for id, u := range users {
+		for _, secret := range []string{u.UUID, u.Password} {
 			if secret != "" {
 				out[secret] = id
 			}
@@ -196,6 +213,7 @@ func (m *UserManager) ApplyEngineByInbound(engine Engine, usersByInbound map[str
 	m.byInbound = nextByInbound
 	m.users = union
 	m.bySecret = secretsFrom(union)
+	m.byCredential = credentialsFrom(union)
 	for id := range m.limiters {
 		if _, ok := union[id]; !ok {
 			toClose = append(toClose, m.detachLimiterLocked(id))
@@ -227,6 +245,7 @@ func (m *UserManager) applyGlobal(users []panelapi.User) error {
 	}
 	m.users = next
 	m.bySecret = secretsFrom(next)
+	m.byCredential = credentialsFrom(next)
 	m.mu.Unlock()
 	for _, l := range toClose {
 		l.Close()
@@ -267,6 +286,8 @@ func (m *UserManager) Resolve(user string) string {
 
 // IsActive reports whether rawUser matches an active user in the current
 // panel snapshot (by numeric ID, UUID, password, or custom username).
+// Intended for trusted internal identity resolution (e.g. stats attribution
+// or loopback egress passthrough after inbound authentication).
 func (m *UserManager) IsActive(rawUser string) bool {
 	if rawUser == "" {
 		return false
@@ -279,6 +300,26 @@ func (m *UserManager) IsActive(rawUser string) bool {
 	}
 	_, active := m.users[id]
 	return active
+}
+
+// AuthenticateCredential validates an untrusted external client secret
+// (such as Hysteria 2 HTTP auth `auth` token). It ONLY accepts real per-user
+// secrets (UUID or Password) and strictly rejects predictable identifiers such
+// as numeric panel user IDs or display Names.
+func (m *UserManager) AuthenticateCredential(secret string) (string, bool) {
+	if secret == "" {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.byCredential[secret]
+	if !ok {
+		return "", false
+	}
+	if _, active := m.users[id]; !active {
+		return "", false
+	}
+	return strconv.Itoa(id), true
 }
 
 func (m *UserManager) ActiveIDs() map[string]struct{} {

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with Race Detector
+        run: go test -race -count=1 -v ./...
+
+      - name: Verify Pure Stdlib and Zero net/http
+        run: |
+          ext_deps="$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./cmd/mini-agent-shell | grep -v '^mini-agent-shell' || true)"
+          if [ -n "$ext_deps" ]; then
+            echo "Forbidden external dependencies found: $ext_deps"
+            exit 1
+          fi
+          if go list -deps ./cmd/mini-agent-shell | grep -qx 'net/http'; then
+            echo "Forbidden net/http import detected"
+            exit 1
+          fi
+
+      - name: Build Linux amd64 and arm64
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/mini-agent-shell-amd64 ./cmd/mini-agent-shell
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/mini-agent-shell-arm64 ./cmd/mini-agent-shell
+          ls -lh /tmp/mini-agent-shell-amd64 /tmp/mini-agent-shell-arm64

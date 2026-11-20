@@ -398,10 +398,18 @@ func main() {
 
 	// Start pure-stdlib local SOCKS5 egress control & rate-limiting hub when
 	// node rate limiting, chained upstream, per-UUID passthrough, or explicit
-	// -egress-listen is requested.
+	// -egress-listen is requested. For sing-box, per-UUID passthrough is
+	// auto-enabled unless SINGBOX_ALLOW_UNACCOUNTED=1 is explicitly set, because
+	// official sing-box lacks reliable per-user stats across SIGHUP.
+	effectiveUserPassthrough := *egressUserPassthrough
+	if driver.Name() == "singbox" && !effectiveUserPassthrough && strings.TrimSpace(os.Getenv("SINGBOX_ALLOW_UNACCOUNTED")) != "1" {
+		effectiveUserPassthrough = true
+		log.Printf("singbox: auto-enabling local SOCKS5 per-UUID egress passthrough for zero-loss TCP/UDP accounting, rate limiting, and instant kick")
+	}
+
 	var egressSrv *egress.Server
 	var egressEndpoint *core.EgressEndpoint
-	if *nodeRateMbps > 0 || strings.TrimSpace(*egressListen) != "" || strings.TrimSpace(*upstream) != "" || *egressUserPassthrough {
+	if *nodeRateMbps > 0 || strings.TrimSpace(*egressListen) != "" || strings.TrimSpace(*upstream) != "" || effectiveUserPassthrough {
 		listen := strings.TrimSpace(*egressListen)
 		if listen == "" {
 			listen = "127.0.0.1:0"
@@ -410,8 +418,8 @@ func main() {
 			ListenAddr:          listen,
 			UpstreamURL:         *upstream,
 			RequireAuth:         true,
-			AllowDynamicUsers:   *egressUserPassthrough,
-			AccountDynamicUsers: *egressUserPassthrough,
+			AllowDynamicUsers:   effectiveUserPassthrough,
+			AccountDynamicUsers: effectiveUserPassthrough,
 			InboundTag:          resolvedInboundTag,
 			AccountTraffic:      false, // static mode relies on core adapter's PollStats; dynamic mode uses AccountDynamicUsers
 		}, h)
@@ -420,7 +428,7 @@ func main() {
 		}
 		egressEndpoint = egressSrv.Endpoint()
 		log.Printf("local egress socks5 hub listening on %s (upstream=%s node_rate_mbps=%d user_passthrough=%v)",
-			egressSrv.Addr(), redactUpstreamURL(*upstream), *nodeRateMbps, *egressUserPassthrough)
+			egressSrv.Addr(), redactUpstreamURL(*upstream), *nodeRateMbps, effectiveUserPassthrough)
 	}
 
 	hy2TuningEnabled := *hy2UpMbps > 0 || *hy2DownMbps > 0 || *hy2IgnoreClientBandwidth || *hy2BrutalDebug

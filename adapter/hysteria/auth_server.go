@@ -209,19 +209,22 @@ func (s *authServer) authenticate(body []byte) string {
 	}
 
 	users := s.hook.Users()
-	matched := ""
-	if users.IsActive(credential) {
-		matched = credential
-	} else if _, pass, ok := strings.Cut(credential, ":"); ok && pass != "" && users.IsActive(pass) {
-		// Support both raw `<uuid>` and `<user>:<uuid>` Hysteria2 client auth strings.
-		matched = pass
+	resolvedID, ok := users.AuthenticateCredential(credential)
+	if !ok {
+		// Support optional "<label>:<secret>" format while still strictly
+		// authenticating ONLY genuine per-user secrets (never numeric ID or Name).
+		if label, pass, hasColon := strings.Cut(credential, ":"); hasColon && pass != "" {
+			if id, passOK := users.AuthenticateCredential(pass); passOK {
+				// If a non-empty label matches some OTHER active user, reject cross-user spoofing.
+				if label != "" && users.IsActive(label) && s.hook.ResolveUser(label) != id {
+					return `{"ok":false}`
+				}
+				resolvedID = id
+				ok = true
+			}
+		}
 	}
-	if matched == "" {
-		return `{"ok":false}`
-	}
-
-	resolvedID := s.hook.ResolveUser(matched)
-	if s.isRevoked(resolvedID) {
+	if !ok || resolvedID == "" || s.isRevoked(resolvedID) {
 		return `{"ok":false}`
 	}
 	out, err := json.Marshal(struct {

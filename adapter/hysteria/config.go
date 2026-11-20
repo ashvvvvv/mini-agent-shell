@@ -22,13 +22,24 @@ const (
 )
 
 type hysteriaConfigMeta struct {
-	AuthType    string
-	AuthURL     string
-	AuthListen  string
-	AuthPath    string
-	StatsListen string
-	StatsSecret string
-	IsJSON      bool
+	AuthType        string
+	AuthURL         string
+	AuthListen      string
+	AuthPath        string
+	StatsListen     string
+	StatsSecret     string
+	Socks5Outbounds []string
+	IsJSON          bool
+}
+
+func (m hysteriaConfigMeta) HasSocks5Addr(host string, port int) bool {
+	want := normalizeDialAddr(net.JoinHostPort(host, strconv.Itoa(port)))
+	for _, addr := range m.Socks5Outbounds {
+		if normalizeDialAddr(addr) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // MarshalConfigIR renders a core-agnostic ConfigIR into an official Hysteria 2
@@ -132,6 +143,12 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 				Listen string `json:"listen"`
 				Secret string `json:"secret"`
 			} `json:"trafficStats"`
+			Outbounds []struct {
+				Type   string `json:"type"`
+				Socks5 struct {
+					Addr string `json:"addr"`
+				} `json:"socks5"`
+			} `json:"outbounds"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
 			return hysteriaConfigMeta{}, fmt.Errorf("parse hysteria json config: %w", err)
@@ -140,6 +157,11 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 		meta.AuthURL = strings.TrimSpace(root.Auth.HTTP.URL)
 		meta.StatsListen = normalizeDialAddr(root.TrafficStats.Listen)
 		meta.StatsSecret = strings.TrimSpace(root.TrafficStats.Secret)
+		for _, ob := range root.Outbounds {
+			if strings.EqualFold(strings.TrimSpace(ob.Type), "socks5") && strings.TrimSpace(ob.Socks5.Addr) != "" {
+				meta.Socks5Outbounds = append(meta.Socks5Outbounds, normalizeDialAddr(ob.Socks5.Addr))
+			}
+		}
 	} else {
 		meta = parseHysteriaYAMLSubset(trimmed)
 	}
@@ -175,7 +197,13 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 		indent := countLeadingSpaces(line)
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "-") {
-			continue
+			// Handle YAML list item entries such as "- name: foo" under outbounds.
+			afterDash := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			if afterDash == "" {
+				continue
+			}
+			trimmed = afterDash
+			indent += 2
 		}
 		k, v, ok := strings.Cut(trimmed, ":")
 		if !ok {
@@ -208,6 +236,8 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 			meta.StatsListen = normalizeDialAddr(val)
 		case "trafficstats.secret":
 			meta.StatsSecret = val
+		case "outbounds.socks5.addr":
+			meta.Socks5Outbounds = append(meta.Socks5Outbounds, normalizeDialAddr(val))
 		}
 	}
 	return meta
@@ -312,20 +342,70 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 			socksCfg["username"] = ep.Username
 			socksCfg["password"] = ep.Password
 		}
-		cfg["outbounds"] = []map[string]any{
-			{
-				"name":   egressOutboundName,
-				"type":   "socks5",
-				"socks5": socksCfg,
-			},
-			{
-				"name": "direct",
-				"type": "direct",
-			},
+		egressOutbound := map[string]any{
+			"name":   egressOutboundName,
+			"type":   "socks5",
+			"socks5": socksCfg,
 		}
-		cfg["acl"] = map[string]any{
-			"inline": []string{egressOutboundName + "(all)"},
+
+		// Merge outbounds: preserve all existing user outbounds, strip only any
+		// previous mini-agent-shell-egress entry, and ensure direct fallback exists.
+		existingOuts, _ := cfg["outbounds"].([]any)
+		mergedOuts := make([]any, 0, len(existingOuts)+2)
+		hasDirect := false
+		for _, item := range existingOuts {
+			if m, ok := item.(map[string]any); ok {
+				name, _ := m["name"].(string)
+				if name == egressOutboundName {
+					continue
+				}
+				if name == "direct" {
+					hasDirect = true
+				}
+			}
+			mergedOuts = append(mergedOuts, item)
 		}
+		mergedOuts = append(mergedOuts, egressOutbound)
+		if !hasDirect {
+			mergedOuts = append(mergedOuts, map[string]any{"name": "direct", "type": "direct"})
+		}
+		cfg["outbounds"] = mergedOuts
+
+		// Merge ACL semantically: NEVER clobber external acl.file or existing
+		// reject(...) security rules. Keep all existing reject / custom rules
+		// BEFORE our catch-all egress rule, replacing only trailing direct(all)/default(all).
+		aclObj, _ := cfg["acl"].(map[string]any)
+		if aclObj != nil {
+			if filePath, _ := aclObj["file"].(string); strings.TrimSpace(filePath) != "" {
+				return nil, fmt.Errorf("hysteria config uses external acl.file %q; refusing to overwrite existing ACL automatically — configure %s(%s) manually", filePath, egressOutboundName, "all")
+			}
+		} else {
+			aclObj = map[string]any{}
+		}
+		rawInline, _ := aclObj["inline"].([]any)
+		mergedInline := make([]string, 0, len(rawInline)+1)
+		for _, item := range rawInline {
+			rule, ok := item.(string)
+			if !ok {
+				continue
+			}
+			trimmedRule := strings.TrimSpace(rule)
+			if trimmedRule == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmedRule, egressOutboundName+"(") {
+				continue
+			}
+			// Replace unconditional catch-all direct(all) / default(all) with our egress hub.
+			lowerRule := strings.ToLower(strings.ReplaceAll(trimmedRule, " ", ""))
+			if lowerRule == "direct(all)" || lowerRule == "default(all)" {
+				continue
+			}
+			mergedInline = append(mergedInline, trimmedRule)
+		}
+		mergedInline = append(mergedInline, egressOutboundName+"(all)")
+		aclObj["inline"] = mergedInline
+		cfg["acl"] = aclObj
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

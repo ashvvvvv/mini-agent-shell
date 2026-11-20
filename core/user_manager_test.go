@@ -62,3 +62,35 @@ func TestUserManagerDirectionalLimitersAndLiveRateUpdate(t *testing.T) {
 		t.Fatalf("userRx rate = %d, want %d", userRx2.Rate(), MbpsToBytes(20))
 	}
 }
+
+func TestAuthenticateCredentialRejectsNumericIDAndDisplayName(t *testing.T) {
+	m := NewUserManager(0)
+	if err := m.ApplyEngine(nil, []panelapi.User{
+		{ID: 301, UUID: "secret-uuid-301", Password: "secret-pass-301", Name: "alice"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Predictable identifiers MUST NEVER pass credential authentication (C-01).
+	for _, bad := range []string{"", "301", "alice", "wrong-secret", "301:alice"} {
+		if id, ok := m.AuthenticateCredential(bad); ok {
+			t.Fatalf("AuthenticateCredential(%q) unexpectedly succeeded as id=%q", bad, id)
+		}
+	}
+
+	// Genuine secrets MUST succeed and resolve to numeric panel ID.
+	for _, good := range []string{"secret-uuid-301", "secret-pass-301"} {
+		id, ok := m.AuthenticateCredential(good)
+		if !ok || id != "301" {
+			t.Fatalf("AuthenticateCredential(%q) = (%q, %v), want (\"301\", true)", good, id, ok)
+		}
+	}
+
+	// Identity resolution still resolves "301" and "alice" for internal stats.
+	if got := m.Resolve("301"); got != "301" {
+		t.Fatalf("Resolve(301) = %q, want 301", got)
+	}
+	if got := m.Resolve("alice"); got != "301" {
+		t.Fatalf("Resolve(alice) = %q, want 301", got)
+	}
+}

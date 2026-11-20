@@ -23,8 +23,8 @@ func init() {
 }
 
 // Driver implements core.Driver for attaching to an already-installed official
-// `sing-box` binary on the host (supporting VLESS+REALITY, Hysteria2, VMess,
-// Trojan, Shadowsocks, TUIC, AnyTLS, dual-node & multi-node topologies).
+// `sing-box` binary on the host (supporting VLESS+REALITY, Hysteria2, AnyTLS,
+// VMess, Trojan, Shadowsocks, TUIC, dual-node & multi-node topologies).
 type Driver struct {
 	runner Runner
 }
@@ -73,19 +73,18 @@ func (d Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core
 	return NewEngineWithRunner(opts, hook, r)
 }
 
-// Engine attaches to an official host `sing-box` binary via validated atomic
-// config updates (`sing-box check -c <tmp>` -> atomic rename -> SIGHUP /
-// systemctl reload), supporting both native zero-patch per-user `auth_user`
-// SOCKS5 egress passthrough and passive Clash API `/connections` stats polling.
+// Engine attaches to an official host `sing-box` binary via transactional
+// validated config updates (`sing-box check -c <tmp>` -> atomic rename ->
+// instance-scoped reload, with automatic rollback to the previous config if
+// reload fails). Per-UUID traffic accounting, rate limiting, and instant kick
+// are handled directly in mini-agent-shell's local SOCKS5 egress hub via
+// sing-box's native `auth_user` routing rules (zero bytes lost across SIGHUP).
 type Engine struct {
-	opts        core.AttachOptions
-	bin         string
-	configPath  string
-	clashAddr   string
-	clashSecret string
-	hook        *core.TrafficHook
-	runner      Runner
-	tracker     *ConnectionTracker
+	opts       core.AttachOptions
+	bin        string
+	configPath string
+	hook       *core.TrafficHook
+	runner     Runner
 
 	mu            sync.Mutex
 	baseConfig    map[string]any
@@ -115,10 +114,8 @@ func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner
 		opts:       opts,
 		bin:        bin,
 		configPath: cfgPath,
-		clashAddr:  strings.TrimSpace(opts.APIAddr),
 		hook:       hook,
 		runner:     runner,
-		tracker:    NewConnectionTracker(),
 		inbounds:   make(map[string]inboundMeta),
 	}, nil
 }
@@ -126,6 +123,13 @@ func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner
 func (e *Engine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// Official sing-box binaries do not ship with_v2ray_api and their Clash API
+	// /connections metadata omits user identity (H-06 / M-05). Require verified
+	// per-UUID SOCKS5 egress passthrough unless SINGBOX_ALLOW_UNACCOUNTED=1 is set.
+	if !e.egressAccountsTraffic() && strings.TrimSpace(os.Getenv("SINGBOX_ALLOW_UNACCOUNTED")) != "1" {
+		return fmt.Errorf("sing-box requires -egress-user-passthrough for reliable per-UUID traffic accounting (official sing-box Clash API /connections lacks user identity and SIGHUP wipes in-memory counters; set SINGBOX_ALLOW_UNACCOUNTED=1 only if you explicitly want user sync without traffic accounting)")
+	}
 
 	raw, err := os.ReadFile(e.configPath)
 	if err != nil {
@@ -159,30 +163,10 @@ func (e *Engine) Start() error {
 	e.inbounds = byTag
 	e.inboundOrder = order
 
-	if e.clashAddr == "" && meta.ClashAPI != "" {
-		e.clashAddr = meta.ClashAPI
-	}
-	e.clashSecret = meta.ClashSecret
-
 	// Optionally launch sing-box if managed via -exec-start.
 	if strings.TrimSpace(e.opts.ExecStart) != "" {
 		if err := e.launchExecStart(); err != nil {
 			return fmt.Errorf("launch sing-box via -exec-start: %w", err)
-		}
-	}
-
-	// Seed Clash API baseline if passive stats polling is active.
-	if !e.egressAccountsTraffic() {
-		if e.clashAddr != "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if rawConns, err := fetchClashConnections(ctx, e.clashAddr, e.clashSecret); err == nil {
-				if conns, err := ParseClashConnectionsJSON(rawConns); err == nil {
-					e.tracker.Seed(conns)
-				}
-			}
-			cancel()
-		} else {
-			log.Printf("sing-box: neither -egress-user-passthrough nor experimental.clash_api is configured; enable -egress-user-passthrough for zero-loss per-UUID accounting, rate limiting, and instant kick")
 		}
 	}
 
@@ -301,29 +285,10 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 	return nil
 }
 
-// PollStats polls sing-box's Clash API `/connections` when running in passive
-// mode (without -egress-user-passthrough). In UserPassthrough mode this is a
-// no-op because egress/socks5 directly counts 100% of TCP+UDP bytes with zero
-// SIGHUP loss.
-func (e *Engine) PollStats(ctx context.Context) error {
-	if e.egressAccountsTraffic() || e.clashAddr == "" {
-		return nil
-	}
-	raw, err := fetchClashConnections(ctx, e.clashAddr, e.clashSecret)
-	if err != nil {
-		return err
-	}
-	conns, err := ParseClashConnectionsJSON(raw)
-	if err != nil {
-		return err
-	}
-	defaultTag := defaultInboundTag
-	e.mu.Lock()
-	if len(e.inboundOrder) > 0 {
-		defaultTag = e.inboundOrder[0]
-	}
-	e.mu.Unlock()
-	e.tracker.Apply(conns, e.hook, defaultTag)
+// PollStats is a no-op for sing-box because per-UUID TCP+UDP traffic is
+// accounted directly in mini-agent-shell's local SOCKS5 egress hub with zero
+// loss across SIGHUP reloads.
+func (e *Engine) PollStats(_ context.Context) error {
 	return nil
 }
 
@@ -342,9 +307,12 @@ func (e *Engine) userEmailLocked(tag string, u panelapi.User) string {
 	return key
 }
 
-// writeCheckAndReload marshals cfg to a sibling temp file, validates it with
-// `sing-box check -c <tmp>` BEFORE atomically replacing e.configPath, and then
-// triggers reload. If validation fails, the live config on disk is untouched.
+// writeCheckAndReload performs a transactional config update (M-01):
+//  1. Snapshots the previous live config file bytes.
+//  2. Writes new JSON to a sibling temp file and validates via `sing-box check`.
+//  3. Atomically renames into place and reloads the target sing-box instance.
+//  4. If reload fails, atomically rolls back the previous config file so disk
+//     state never diverges from the running process.
 func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, managed *exec.Cmd) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -352,30 +320,18 @@ func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, ma
 	}
 	data = append(data, '\n')
 
-	dir := filepath.Dir(e.configPath)
-	tmp, err := os.CreateTemp(dir, ".mini-agent-shell-singbox-*.json")
+	prevData, prevReadErr := os.ReadFile(e.configPath)
+
+	tmpPath, err := writeSiblingTempFile(e.configPath, data)
 	if err != nil {
-		return fmt.Errorf("create temp sing-box config in %q: %w", dir, err)
+		return fmt.Errorf("create temp sing-box config: %w", err)
 	}
-	tmpPath := tmp.Name()
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
 			_ = os.Remove(tmpPath)
 		}
 	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 
 	if err := e.runner.CheckConfig(ctx, e.bin, tmpPath); err != nil {
 		return fmt.Errorf("validate sing-box config (%s check): %w", e.bin, err)
@@ -386,6 +342,20 @@ func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, ma
 	}
 	cleanupTmp = false
 
+	reloadErr := e.triggerReload(ctx, managed)
+	if reloadErr != nil {
+		if prevReadErr == nil {
+			if rbErr := restoreAtomicFile(e.configPath, prevData); rbErr != nil {
+				return fmt.Errorf("reload sing-box failed (%v) and config rollback also failed (%v)", reloadErr, rbErr)
+			}
+			return fmt.Errorf("reload sing-box failed (previous config restored): %w", reloadErr)
+		}
+		return reloadErr
+	}
+	return nil
+}
+
+func (e *Engine) triggerReload(ctx context.Context, managed *exec.Cmd) error {
 	if managed != nil && managed.Process != nil {
 		if runtime.GOOS != "windows" {
 			if err := managed.Process.Signal(syscall.SIGHUP); err == nil {
@@ -397,8 +367,43 @@ func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, ma
 		_, _ = managed.Process.Wait()
 		return e.launchExecStart()
 	}
+	return e.runner.ReloadExternal(ctx, e.bin, e.configPath)
+}
 
-	return e.runner.ReloadExternal(ctx, e.bin)
+func writeSiblingTempFile(targetPath string, data []byte) (string, error) {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".mini-agent-shell-singbox-*.json")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func restoreAtomicFile(targetPath string, data []byte) error {
+	tmpPath, err := writeSiblingTempFile(targetPath, data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (e *Engine) launchExecStart() error {
