@@ -543,13 +543,31 @@ type egressUserTarget struct {
 }
 
 // injectEgressIntoConfig appends shell SOCKS5 outbound(s) and inserts matching
-// route rules right after any leading non-routing rules (e.g. action="sniff",
-// action="resolve", or protocol="dns" hijack rules) so sniffing continues to work.
-func injectEgressIntoConfig(cfg map[string]any, ep *core.EgressEndpoint, managedTags []string, perUserTargets []egressUserTarget) {
+// route rules right after any leading non-routing and security deny rules.
+// It refuses takeover if an existing forwarding rule ahead of the insertion
+// point could match managed inbounds and silently bypass egress accounting (R-01).
+func injectEgressIntoConfig(cfg map[string]any, ep *core.EgressEndpoint, managedTags []string, perUserTargets []egressUserTarget) error {
 	if ep == nil || ep.Host == "" || ep.Port <= 0 {
-		return
+		return nil
 	}
 	stripManagedEgress(cfg)
+
+	route, ok := cfg["route"].(map[string]any)
+	if !ok || route == nil {
+		route = map[string]any{}
+		cfg["route"] = route
+	}
+	existingRules, _ := route["rules"].([]any)
+
+	// Preserve ALL pre-routing & security deny rules (sniff / resolve / hijack-dns /
+	// non-catch-all reject / block) strictly BEFORE our injected egress rules so
+	// egress takeover can NEVER bypass existing private-IP or ACL blocks (H-02),
+	// AND verify no preceding forwarding rule can divert managed-inbound traffic
+	// around our accounting egress hub (R-01).
+	insertIdx := findEgressRuleInsertIndex(existingRules)
+	if err := validateRulesForEgressAccounting(existingRules, insertIdx, managedTags); err != nil {
+		return err
+	}
 
 	rawOuts, _ := cfg["outbounds"].([]any)
 	newRules := make([]any, 0)
@@ -581,23 +599,124 @@ func injectEgressIntoConfig(cfg map[string]any, ep *core.EgressEndpoint, managed
 	}
 	cfg["outbounds"] = rawOuts
 
-	route, ok := cfg["route"].(map[string]any)
-	if !ok || route == nil {
-		route = map[string]any{}
-		cfg["route"] = route
-	}
-	existingRules, _ := route["rules"].([]any)
-
-	// Preserve ALL pre-routing & security deny rules (sniff / resolve / hijack-dns /
-	// non-catch-all reject / block) strictly BEFORE our injected egress rules so
-	// egress takeover can NEVER bypass existing private-IP or ACL blocks (H-02).
-	insertIdx := findEgressRuleInsertIndex(existingRules)
-
 	merged := make([]any, 0, len(existingRules)+len(newRules))
 	merged = append(merged, existingRules[:insertIdx]...)
 	merged = append(merged, newRules...)
 	merged = append(merged, existingRules[insertIdx:]...)
 	route["rules"] = merged
+	return nil
+}
+
+// validateConfigForEgressAccounting checks cfg's route.rules (after ignoring any
+// existing mini-agent-shell-* rules) and rejects configs where a custom forwarding
+// rule sits ahead of security deny rules and would bypass egress accounting (R-01).
+func validateConfigForEgressAccounting(cfg map[string]any, managedTags []string) error {
+	route, ok := cfg["route"].(map[string]any)
+	if !ok || route == nil {
+		return nil
+	}
+	rawRules, _ := route["rules"].([]any)
+	existingRules := make([]any, 0, len(rawRules))
+	for _, item := range rawRules {
+		if m, ok := item.(map[string]any); ok {
+			if strings.HasPrefix(stringField(m, "outbound"), egressTagPrefix) {
+				continue
+			}
+		}
+		existingRules = append(existingRules, item)
+	}
+	insertIdx := findEgressRuleInsertIndex(existingRules)
+	return validateRulesForEgressAccounting(existingRules, insertIdx, managedTags)
+}
+
+func validateRulesForEgressAccounting(existingRules []any, insertIdx int, managedTags []string) error {
+	if insertIdx <= 0 {
+		return nil
+	}
+	managedSet := make(map[string]struct{}, len(managedTags))
+	for _, tag := range managedTags {
+		if t := strings.TrimSpace(tag); t != "" {
+			managedSet[t] = struct{}{}
+		}
+	}
+	for i := 0; i < insertIdx && i < len(existingRules); i++ {
+		m, ok := existingRules[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		if isNonBypassingRule(m) {
+			continue
+		}
+		if ruleMatchesManagedInbound(m, managedSet) {
+			outDesc := firstNonEmpty(stringField(m, "outbound"), stringField(m, "action"), "route")
+			return fmt.Errorf("sing-box route.rules[%d] forwards traffic (%q) for managed inbound(s) ahead of security reject rules (egress insert index=%d), which would bypass per-UUID egress traffic accounting (R-01); move reject/block security rules ahead of custom outbound rules or scope that rule strictly to unmanaged inbounds before attaching", i, outDesc, insertIdx)
+		}
+	}
+	return nil
+}
+
+// isNonBypassingRule reports whether a route rule cannot forward managed-inbound
+// user egress traffic around mini-agent-shell's SOCKS5 accounting hub.
+func isNonBypassingRule(m map[string]any) bool {
+	action := strings.ToLower(strings.TrimSpace(stringField(m, "action")))
+	outbound := strings.ToLower(strings.TrimSpace(stringField(m, "outbound")))
+	switch action {
+	case "sniff", "resolve", "hijack-dns", "route-options", "reject":
+		return true
+	case "", "route":
+		return outbound == "block"
+	default:
+		return false
+	}
+}
+
+// ruleMatchesManagedInbound returns true unless the rule is explicitly and
+// non-invertedly restricted to unmanaged inbound tag(s) disjoint from managedSet.
+func ruleMatchesManagedInbound(m map[string]any, managedSet map[string]struct{}) bool {
+	if inv, _ := m["invert"].(bool); inv {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(stringField(m, "type")), "logical") {
+		return true
+	}
+	inbounds := extractRuleStringList(m["inbound"])
+	if len(inbounds) == 0 {
+		return true
+	}
+	for _, tag := range inbounds {
+		if _, ok := managedSet[tag]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func extractRuleStringList(v any) []string {
+	switch x := v.(type) {
+	case string:
+		if s := strings.TrimSpace(x); s != "" {
+			return []string{s}
+		}
+	case []string:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 // findEgressRuleInsertIndex returns the safe insertion position inside existing
@@ -614,9 +733,9 @@ func findEgressRuleInsertIndex(existingRules []any) int {
 		}
 		action := strings.ToLower(strings.TrimSpace(stringField(m, "action")))
 		outbound := strings.ToLower(strings.TrimSpace(stringField(m, "outbound")))
-		// Pre-routing actions (sniff / resolve / hijack-dns) are non-terminal
-		// or DNS-only and always precede egress routing rules.
-		if action == "sniff" || action == "resolve" || action == "hijack-dns" {
+		// Pre-routing actions (sniff / resolve / hijack-dns / route-options) are
+		// non-terminal or DNS-only and always precede egress routing rules.
+		if action == "sniff" || action == "resolve" || action == "hijack-dns" || action == "route-options" {
 			insertIdx = i + 1
 			continue
 		}

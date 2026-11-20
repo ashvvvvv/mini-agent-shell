@@ -12,6 +12,7 @@ type Syncer struct {
 	BeforeSnapshot func(context.Context) error
 	Snapshot       func() map[string]map[string][2]int64
 	Commit         func(map[string]map[string][2]int64)
+	PersistPending func(map[string]map[string][2]int64) error
 	Users          func([]User) error
 	Every          time.Duration
 
@@ -108,16 +109,26 @@ func (s *Syncer) flush(ctx context.Context) {
 	acked, err := s.Panel.PushTraffic(ctx, delta)
 	if err != nil {
 		log.Printf("panel api push traffic: %v", err)
-		if len(acked) == 0 {
-			return
+		if len(acked) > 0 {
+			// Partial success: commit only the acknowledged inbounds so the
+			// retry covers the failed nodes without re-billing the confirmed
+			// ones.
+			s.Commit(commitDelta(delta, acked))
 		}
-		// Partial success: commit only the acknowledged inbounds so the
-		// retry covers the failed nodes without re-billing the confirmed
-		// ones.
-		s.Commit(commitDelta(delta, acked))
+		s.persistRemaining()
 		return
 	}
 	s.Commit(commitDelta(delta, nil))
+	s.persistRemaining()
+}
+
+func (s *Syncer) persistRemaining() {
+	if s.PersistPending == nil || s.Snapshot == nil {
+		return
+	}
+	if err := s.PersistPending(s.Snapshot()); err != nil {
+		log.Printf("persist pending traffic checkpoint: %v", err)
+	}
 }
 
 func flatten(in map[string]map[string][2]int64) map[string][2]int64 {

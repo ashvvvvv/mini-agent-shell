@@ -228,6 +228,27 @@ func fetchTraffic(ctx context.Context, addr, secret string) (map[string][2]int64
 	return ParseTrafficJSON(raw)
 }
 
+// ParseOnlineJSON parses Hysteria 2's `GET /online` response (`{"<id>": <conns>}`).
+func ParseOnlineJSON(raw []byte) (map[string]int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) {
+		return map[string]int{}, nil
+	}
+	var m map[string]int
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return nil, fmt.Errorf("parse hysteria /online json: %w", err)
+	}
+	return m, nil
+}
+
+func fetchOnline(ctx context.Context, addr, secret string) (map[string]int, error) {
+	raw, err := doHysteriaAPI(ctx, addr, secret, "GET", "/online", nil)
+	if err != nil {
+		return nil, err
+	}
+	return ParseOnlineJSON(raw)
+}
+
 func kickUsers(ctx context.Context, addr, secret string, ids []string) error {
 	if len(ids) == 0 || strings.TrimSpace(addr) == "" {
 		return nil

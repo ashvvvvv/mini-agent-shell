@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -158,6 +157,13 @@ func (e *Engine) Start() error {
 	if len(order) == 0 {
 		return fmt.Errorf("no manageable proxy inbounds found in sing-box config %q", e.configPath)
 	}
+	// R-01: Fail fast on startup if an existing forwarding rule ahead of reject
+	// rules would allow managed-inbound traffic to bypass egress accounting.
+	if e.opts.EgressProxy != nil {
+		if err := validateConfigForEgressAccounting(baseCfg, order); err != nil {
+			return err
+		}
+	}
 
 	e.baseConfig = baseCfg
 	e.inbounds = byTag
@@ -272,7 +278,9 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 	}
 
 	if e.opts.EgressProxy != nil {
-		injectEgressIntoConfig(cfg, e.opts.EgressProxy, e.inboundOrder, perUserTargets)
+		if err := injectEgressIntoConfig(cfg, e.opts.EgressProxy, e.inboundOrder, perUserTargets); err != nil {
+			return err
+		}
 	}
 
 	if err := e.writeCheckAndReload(context.Background(), cfg, e.managedCmd); err != nil {
@@ -320,9 +328,10 @@ func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, ma
 	}
 	data = append(data, '\n')
 
+	prevInfo, _ := os.Stat(e.configPath)
 	prevData, prevReadErr := os.ReadFile(e.configPath)
 
-	tmpPath, err := writeSiblingTempFile(e.configPath, data)
+	tmpPath, err := core.WriteTempFilePreservingMeta(e.configPath, ".mini-agent-shell-singbox-*.json", data)
 	if err != nil {
 		return fmt.Errorf("create temp sing-box config: %w", err)
 	}
@@ -345,7 +354,7 @@ func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, ma
 	reloadErr := e.triggerReload(ctx, managed)
 	if reloadErr != nil {
 		if prevReadErr == nil {
-			if rbErr := restoreAtomicFile(e.configPath, prevData); rbErr != nil {
+			if rbErr := core.WriteFileWithMeta(e.configPath, ".mini-agent-shell-singbox-rb-*.json", prevData, prevInfo); rbErr != nil {
 				return fmt.Errorf("reload sing-box failed (%v) and config rollback also failed (%v)", reloadErr, rbErr)
 			}
 			return fmt.Errorf("reload sing-box failed (previous config restored): %w", reloadErr)
@@ -368,42 +377,6 @@ func (e *Engine) triggerReload(ctx context.Context, managed *exec.Cmd) error {
 		return e.launchExecStart()
 	}
 	return e.runner.ReloadExternal(ctx, e.bin, e.configPath)
-}
-
-func writeSiblingTempFile(targetPath string, data []byte) (string, error) {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".mini-agent-shell-singbox-*.json")
-	if err != nil {
-		return "", err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return "", err
-	}
-	return tmpPath, nil
-}
-
-func restoreAtomicFile(targetPath string, data []byte) error {
-	tmpPath, err := writeSiblingTempFile(targetPath, data)
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
 }
 
 func (e *Engine) launchExecStart() error {

@@ -4,7 +4,7 @@
 
 本项目采用 **`流量 -> 官方入站内核 -> 伴生壳（本地 SOCKS5 出口中枢）-> 直连或链式上游`** 架构，**不内嵌、不捆绑任何代理内核源码**。目前已内置四大主流官方二进制适配器——**`mita` (Mieru)**、**`xray` (Xray-core)**、**`singbox` (sing-box，含 VLESS / Hysteria2 / AnyTLS)** 与 **`hysteria` (独立官方 Hysteria2)**，安装运行这个 ~6 MB 的单文件伴生壳，即可为其赋予完整的面板对接与流量治理能力：
 
-1. **Xboard / UniProxy 面板对接**：拉取节点配置、周期同步用户表、两阶段防丢账流量上报（`SnapshotDelta -> CommitSnapshot`）。
+1. **Xboard / UniProxy 面板对接**：拉取节点配置、周期同步用户表、两阶段防丢账流量上报（`SnapshotDelta -> CommitSnapshot`），并通过默认启用的原子持久化流量检查点（`-state-file`）保证面板宕机叠加进程崩溃重启后未确认的增量流量可自动恢复补报（注：上游 Xboard 标准 `/api/v1/server/UniProxy/push` 接口本身不含幂等批次 ID，若 HTTP 响应在服务端落账后、客户端收到确认前断开仍属上游协议层 at-least-once 边界）。
 2. **不断流用户鉴权同步**：通过 `core.UserChanges` 只在认证凭据变动时触发内核热重载（如官方 `mita replace config` + `mita reload`、官方 `xray api adu`/`rmu`、或官方 `sing-box check` 校验 + 原子替换 + `SIGHUP`/`systemctl reload`），无变更或仅改限速时 **0 子进程调用、0 断流**。
 3. **高性能出口控制中枢（`egress/socks5` + `egress/upstream`）**：
    - **TCP Linux `splice(2)` 零拷贝快路径**：无活跃限速时通过内核 `splice(2)` 零拷贝直通；一旦限速动态开启，自动无缝切换为 16KB 池化令牌桶限速转发，**不中断已建立连接**。
@@ -13,8 +13,8 @@
 4. **双模式按 UUID 统计、限速与踢人**：
    - **原版官方内核模式**：
      - **`xray`**：通过内置 gRPC CLI (`xray api lsi/inbounduser/adu/rmu/statsquery/ado/adrules/rmrules/rmo`) 零停机热接管、热退出；**免打补丁即可直接开启 `-egress-user-passthrough`**（动态批量下发按用户 SOCKS5 出站与路由规则），为原版 `xray` 解锁单用户实时限速、删用户秒踢存量 TCP/UDP 连接与链式出站。
-     - **`singbox`**：同时支持 **VLESS + REALITY、Hysteria2、AnyTLS（含 `padding_scheme`）** 以及 VMess/Trojan/SS/TUIC 多协议与 Topology；启动时**自动开启免补丁 Per-UUID 出口透传**（原生 `auth_user` 路由 + 按用户 SOCKS5 出站，严格保留原有 `ip_is_private`/`reject`/`block` 安全拒绝规则优先级，彻底解决官方 `sing-box` 无 `with_v2ray_api`、Clash API `/connections` 无用户字段且 `SIGHUP` 清零统计丢账的问题），支持事务性配置替换（重载失败自动回滚）与单实例精准重载。
-     - **`hysteria`（独立官方 Hysteria2）**：通过纯标准库 HTTP/1.1 Keep-Alive 实时凭据鉴权回调（仅校验真实 UUID/密码，绝不接受可枚举数字 ID 或用户名）+ 强校验 `trafficStats` API（`GET /traffic` 精准按用户计费 + `POST /kick` 持久化重试队列），**用户增删 0 重启、0 改配置**，托管 JSON 模式下安全合并既有 `reject(...)` ACL 并接入壳子出口。
+     - **`singbox`**：同时支持 **VLESS + REALITY、Hysteria2、AnyTLS（含 `padding_scheme`）** 以及 VMess/Trojan/SS/TUIC 多协议与 Topology；启动时**自动开启免补丁 Per-UUID 出口透传**（原生 `auth_user` 路由 + 按用户 SOCKS5 出站，严格保留原有 `ip_is_private`/`reject`/`block` 安全拒绝规则优先级，并**拒绝存在前置转发规则绕过计费的不安全配置**），支持保留原文件权限与 Unix UID/GID 的事务性配置替换（重载失败自动回滚）与单实例 `MainPID`/`cmdline` 校验重载。
+     - **`hysteria`（独立官方 Hysteria2）**：通过纯标准库 HTTP/1.1 Keep-Alive 实时凭据鉴权回调（仅校验真实 UUID/密码，绝不接受可枚举数字 ID 或用户名；Attach 模式强校验 `-config`、固定非 `:0` 回调端口及完整 SOCKS5 凭据与 ACL）+ 强校验 `trafficStats` API（`GET /traffic` 精准按用户计费 + 代次版本化 `POST /kick` 重试队列 + 启动/崩溃恢复 `GET /online` 存量会话对账），**用户增删 0 重启、0 改配置**，托管 JSON 模式下保留权限与归属安全合并既有 `reject(...)` ACL，启动或探测失败自动原子回滚原配置。
      - **`mita`**：通过 `mita describe config`/`replace config`/`reload` 零停机热更新用户，`mita get metrics` 采集按 UUID 精准流量，`-node-rate-mbps` 与 `-upstream` 开箱即用。
    - **单规则 O(1) `$USER` 透传模式**：`mita` 配合 6 行 [`patches/mita-egress-user-passthrough.patch`](patches/mita-egress-user-passthrough.patch) 解锁 `-egress-user-passthrough`；超大用户数 `xray` 节点也可选用 9 行 [`patches/xray-socks-user-passthrough.patch`](patches/xray-socks-user-passthrough.patch) 配合 `XRAY_EGRESS_DOLLAR_USER=1` 将出站路由压缩为单条规则。
 
@@ -41,7 +41,8 @@
 ```text
 .
 ├── cmd/mini-agent-shell/
-│   ├── main.go               # CLI 入口、-core 适配器选择、本地 /stats Socket、本地 SOCKS5 出口中枢与 GC/内存保护
+│   ├── main.go               # CLI 入口、-core 适配器选择、只读本地 /stats、持久化流量检查点、SOCKS5 出口中枢与内存保护
+│   ├── stats_test.go         # 本地 /stats 只读护栏测试（拒绝 ?reset=1 返回 403）
 │   ├── topology_panel.go     # 多节点 topology 面板协调器
 │   └── runtime_debug.go      # 可选 CSV 运行时/cgroup 内存诊断采样
 ├── adapter/                  # 【外部官方二进制伴生适配器目录】
@@ -82,7 +83,9 @@
 │   ├── ir.go                 # 与内核无关的配置中间表示（ConfigIR / InboundIR / MieruIR / OutboundIR / RouteRuleIR）
 │   ├── xboard.go             # Xboard 面板配置拉取、Topology IR 组装与 ECDSA P-256 自签证书生成
 │   ├── user_delta.go         # 认证增量对比 UserChanges（跳过仅限速变更，防止无意义重载）
-│   └── user_manager.go       # UUID/密码/用户名 -> 面板数字 ID 映射、IsActive 实时查询与双层双向令牌桶管理
+│   ├── user_manager.go       # 严格凭据认证 AuthenticateCredential() / 身份解析 ResolveUser() 与双层双向令牌桶管理
+│   ├── checkpoint.go         # 原子持久化未上报流量检查点（-state-file，抗面板断联 + 进程崩溃重启）
+│   └── atomicfile.go         # 跨平台原子文件替换（保留原文件权限与 Unix UID/GID 归属，不锁死非 root 代理服务）
 ├── counter/
 │   ├── counter.go            # 纯标准库 atomic.Int64 原子流量账本（含 ReadFrom splice 透传、Delta 游标与事务确认）
 │   └── ratelimit.go          # 纯标准库纳秒令牌桶（Wait/Allow/Active + 零协程 Track 连接追踪与 Close 秒踢）
@@ -267,8 +270,8 @@
 ```
 
 - **默认零丢账精准计费**：由于官方 Release 版 `sing-box` 默认不含 `with_v2ray_api`、且 Clash API `/connections` 元数据不包含用户身份并会漏掉短连接，`mini-agent-shell -core singbox` 启动时会自动启用本地 SOCKS5 Per-UUID 出口透传，通过 `auth_user` 将每个用户的流量送入壳子本地中枢，**100% 精准统计 TCP + UDP 流量且 `SIGHUP` 重载零丢账**，同时获得单用户实时限速、删人秒踢与 `-upstream` 链式出站。
-- **严格保留原有安全拒绝规则优先级**：出口规则会自动插入在所有既有 `sniff`、`resolve`、`hijack-dns` 与带条件的 `reject`/`block` 安全规则（如 `ip_is_private: true`、`ip_cidr` 内网拦截）**之后**，确保出口接管绝不会绕过原有内网防护策略。
-- **事务性更新与单实例精准重载**：每次变更先执行 `sing-box check -c <tmp>`，通过后原子替换并只重载当前接管的单个 `sing-box` 实例（依次支持 `SINGBOX_RELOAD_CMD`、`SINGBOX_PID_FILE`、`systemctl reload <SINGBOX_SERVICE>`、以及 Linux `/proc/<pid>/cmdline` 唯一配置文件路径匹配，绝不盲目 `pkill -x` 误伤同机其他实例）；若重载失败会自动原子回滚旧配置文件。
+- **严格保留原有安全拒绝规则优先级并防绕过计费**：出口规则会自动插入在所有既有 `sniff`、`resolve`、`hijack-dns` 与带条件的 `reject`/`block` 安全规则（如 `ip_is_private: true`、`ip_cidr` 内网拦截）**之后**；若原有配置在 `reject` 规则**之前**存在会匹配当前接管入站的普通转发规则（如 `domain_suffix -> warp`），启动时将直接报错拒绝自动接管，杜绝部分流量绕过本地 SOCKS5 计费中枢。
+- **事务性更新、权限保持与单实例精准重载**：每次变更先执行 `sing-box check -c <tmp>`，通过后保留原文件权限与 Unix `UID/GID` 原子替换并只重载当前接管的单个 `sing-box` 实例（依次支持 `SINGBOX_RELOAD_CMD`、`SINGBOX_PID_FILE`、显式 `SINGBOX_SERVICE`、校验 `MainPID` `/proc/<pid>/cmdline` 匹配当前 `-config` 后才执行的默认 `systemctl reload sing-box`、以及 Linux `/proc` 唯一配置路径匹配，绝不盲目 `pkill -x` 或误重载其他实例）；若重载失败会自动原子回滚旧配置文件及权限。
 - **退出自动卸载**：Attach 模式下退出 `mini-agent-shell` 时，会自动剔除 `mini-agent-shell-*` 动态规则与出站并重新校验重载，宿主机 `sing-box` 不会出现黑洞。
 
 ### 场景 2：单实例同时跑 VLESS-REALITY + Hysteria2（或 Topology 多节点）
@@ -348,10 +351,10 @@ trafficStats:
   -panel-node-id 22
 ```
 
-- **严格凭据鉴权 + 零重启**：HTTP 回调仅接受真实用户 UUID/密码（严格拒绝可枚举数字 ID、显示用户名及跨用户伪造标签）；新用户秒连生效，0 改配置、0 重启。
-- **持久化重试踢人**：删用户时先在鉴权回调内存即时吊销，再加入持久化 `pendingKick` 队列调用 `POST /kick`；若遇管理 API 短暂超时/500，会在后续每轮同步与统计轮询中持续重试直到成功。
-- **精准计费与抗重启**：通过 `GET /traffic` 采集（自动映射服务端 `rx` 为用户上行、`tx` 为用户下行），启动 `Seed` 去重历史流量并兼容 `hysteria` 重启归零。
-- **安全合并既有 ACL**：托管 JSON 模式下注入 `socks5` 出口时，保留既有出站及所有 `reject(...)` 安全规则在 `mini-agent-shell-egress(all)` 之前（若配置引用了外部 `acl.file` 则明确拒绝自动覆盖）；独立官方 `hysteria` 不支持单用户 Per-UUID 限速（单用户 HY2 限速请使用 `-core singbox`）。
+- **严格凭据鉴权 + Attach 强校验 + 零重启**：HTTP 回调仅接受真实用户 UUID/密码（严格拒绝可枚举数字 ID、显示用户名及跨用户伪造标签）；Attach 模式强制要求 `-config`（除非显式设置 `HYSTERIA_TRUST_EXTERNAL_AUTH=1`），拒绝 `auth.http.url` 中的 `:0` 端口并校验实际绑定地址一致，若启用本地出口还会完整核对 SOCKS5 地址、凭据及 ACL/默认出站路由；新用户秒连生效，0 改配置、0 重启。
+- **代次版本化重试踢人与崩溃对账**：删用户时先在鉴权回调内存即时吊销，再加入代次版本化 `pendingKick` 队列调用 `POST /kick`（避免并发重加/再删竞态抹除新踢人任务）；进程冷启动或崩溃重启后的首次同步会自动查询 `GET /online`，发现已不在面板活跃列表中的存量在线会话立即补踢。
+- **精准计费与抗重启**：通过 `GET /traffic` 采集（自动映射服务端 `rx` 为用户上行、`tx` 为用户下行），启动 `Seed` 去重历史流量并兼容 `hysteria` 重启归零，叠加 `-state-file` 检查点避免壳子重启丢失未上报增量。
+- **安全合并既有 ACL 与失败回滚**：托管 JSON 模式下注入 `socks5` 出口时，保留原文件权限/Unix 归属、既有出站及所有 `reject(...)` 安全规则在 `mini-agent-shell-egress(all)` 之前（若引用外部 `acl.file` 则拒绝自动覆盖）；若随后拉起子进程或 `trafficStats` 健康检查失败，会自动原子回滚原配置文件；独立官方 `hysteria` 不支持单用户 Per-UUID 限速（单用户 HY2 限速请使用 `-core singbox`）。
 
 ### 场景 2：从 Xboard 一键生成官方 `hysteria` 配置并接入壳子出口限速/链式
 
@@ -374,12 +377,12 @@ trafficStats:
   -panel-node-id 22
 ```
 
-### 查询本地实时流量与健康状态
+### 查询本地实时流量与健康状态（只读接口）
 
 ```bash
 # 查询累积流量（返回 { "<inboundTag>": { "<panel_uid>": [<up_bytes>, <down_bytes>] } }）
 curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/stats
-# 查询未上报的增量流量
+# 查询未上报的增量流量（只读，不修改计数；任何 ?reset=1 请求均返回 403 Forbidden）
 curl --unix-socket /tmp/mini-agent-shell.sock "http://localhost/stats?delta=1"
 # 健康检查
 curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
@@ -411,9 +414,9 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
    }
    ```
    - **参考对接方式**：
-     - **官方 `hysteria` (Hysteria2)**：启动本地 HTTP 鉴权回调（对应 `auth.type: http`），`PollStats` 用 `panelapi` 极简 HTTP 客户端轮询 `GET /traffic?clear=1` 写入 `hook.Storage`，删用户时调用 `POST /kick`；出口也可统一指向壳子本地 SOCKS5 出口中枢。
+     - **官方 `hysteria` (Hysteria2)**：启动本地 HTTP 鉴权回调（对应 `auth.type: http`），`PollStats` 轮询 `GET /traffic` 按单调增量写入 `hook.Storage`，首次同步调用 `GET /online` 核对存量会话，删用户时通过代次版本化队列调用 `POST /kick`。
      - **官方 `xray`**：通过本地 CLI (`xray api adu`/`rmu`/`statsquery`) 实现热增删用户与 `PollStats`，或在路由规则中按用户指向壳子本地 SOCKS5（免补丁支持 Per-UUID 透传）。
-     - **官方 `sing-box`**：生成配置 + `SIGHUP` 热重载，通过路由规则按 `auth_user` 指向壳子本地 SOCKS5 或通过 Clash/Stats API 采集流量。
+     - **官方 `sing-box`**：生成配置 + `sing-box check` 事务性热重载，通过路由规则按 `auth_user` 指向壳子本地 SOCKS5 实现零丢账按用户计费与限速。
 2. 在 `adapter/<name>/` 的 `init()` 中调用 `core.RegisterDriver(NewDriver(), aliases...)`。
 3. 在 [`cmd/mini-agent-shell/main.go`](cmd/mini-agent-shell/main.go) 中添加一行 `_ "mini-agent-shell/adapter/<name>"` 即可通过 `-core <name>` 在运行时切换。
 
@@ -435,14 +438,15 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
 | :--- | :--- | :--- |
 | `-core` | `mita` | 外部官方二进制适配器名称（支持 `mita`/`mieru`、`xray`/`xray-core`/`vless`、`singbox`/`sing-box`/`sb`、`hysteria`/`hysteria2`/`hy2`） |
 | `-core-bin` | `""` | 宿主机官方二进制路径（留空使用适配器默认名如 `mita`、`xray`、`sing-box`、`hysteria`） |
-| `-core-api` | `""` | 外部内核控制面 API 地址（`xray` 默认 `127.0.0.1:10085`，`singbox` Clash API 如 `127.0.0.1:9090`，`hysteria` `trafficStats` 默认 `127.0.0.1:9999`） |
+| `-core-api` | `""` | 外部内核控制面 API 地址（`xray` 默认 `127.0.0.1:10085`，`hysteria` `trafficStats` 默认 `127.0.0.1:9999`） |
 | `-exec-start` | `""` | 可选启动命令（Attach 模式下留空，由 systemd 管理官方内核；填写则在内核未运行时自动拉起） |
-| `-config` | `""` | 可选基础配置文件路径（`mita`/`xray` 留空读取现网运行态配置；`singbox` 留空默认 `/etc/sing-box/config.json`） |
+| `-config` | `""` | 可选基础配置文件路径（`mita`/`xray` 留空读取现网运行态配置；`singbox` 留空默认 `/etc/sing-box/config.json`；`hysteria` Attach 模式强制校验） |
 | `-inbound-tag` | `""` | 可选流量归属入站 Tag 过滤/覆盖（单入站 Attach 模式下自动绑定发现的真实入站 Tag） |
 | `-egress-listen` | `""` | 本地 SOCKS5 出口控制中枢监听地址（设置 `-node-rate-mbps` / `-upstream` / `-egress-user-passthrough` 时自动启用 `127.0.0.1:0`） |
 | `-upstream` | `""` | 出口上游：`""` / `direct` 直连，或 `socks5://[user:pass@]host:port`（`socks5h://`）链式多跳转发（支持 TCP + UDP） |
 | `-egress-user-passthrough` | `false` | 开启出口中枢 Per-UUID 模式：动态 UUID 鉴权、按 UUID 计费、单用户实时双向限速与删人秒踢（`xray` / `singbox` 免补丁原生支持；`mita` 自动注入 `$USER`） |
-| `-api` | `unix:/tmp/mini-agent-shell.sock` | 本地 `/stats` 与 `/health` 监听地址（支持 `unix:/path` 或 `127.0.0.1:port`，留空禁用） |
+| `-api` | `unix:/tmp/mini-agent-shell.sock` | 只读本地 `/stats` 与 `/health` 监听地址（支持 `unix:/path` 或 `127.0.0.1:port`，留空禁用；禁止 `?reset=1`） |
+| `-state-file` | 自动（临时目录按实例隔离） | 未上报增量流量原子持久化检查点路径（防面板故障 + 进程崩溃丢账；设为 `none` 禁用） |
 | `-users` | `""` | 本地静态用户 JSON 文件路径（无面板模式调试用） |
 | `-panel-url` / `-panel-token` | `""` | Xboard / UniProxy 面板地址与节点 Token |
 | `-panel-node-id` / `-panel-node-type` | `""` / 跟随适配器 | 面板节点 ID 与节点类型（`mita` 默认 `mieru`） |

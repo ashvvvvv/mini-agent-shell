@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -484,5 +485,222 @@ func TestSingboxMarshalAndSyncAnyTLSWithPaddingScheme(t *testing.T) {
 	rules := disk["route"].(map[string]any)["rules"].([]any)
 	if len(rules) != 1 || rules[0].(map[string]any)["auth_user"].([]any)[0] != "anytls-uuid-401" {
 		t.Fatalf("expected auth_user route rule for anytls user, got %#v", rules)
+	}
+}
+
+func TestSingboxRefusesBypassingForwardRuleBeforeReject(t *testing.T) {
+	dir := t.TempDir()
+
+	// R-01 case 1: Custom outbound forwarding rule before private-IP reject rule
+	// would let matching traffic (example.org) bypass per-UUID SOCKS5 accounting!
+	bypassCases := []struct {
+		name  string
+		rules string
+	}{
+		{
+			name:  "domain_suffix_warp_before_reject",
+			rules: `[{"domain_suffix":["example.org"],"outbound":"warp"},{"ip_is_private":true,"action":"reject"}]`,
+		},
+		{
+			name:  "action_route_before_reject",
+			rules: `[{"action":"sniff"},{"domain_suffix":["example.org"],"action":"route","outbound":"warp"},{"ip_is_private":true,"action":"reject"}]`,
+		},
+		{
+			name:  "inverted_unmanaged_inbound_before_reject",
+			rules: `[{"inbound":["other-in"],"invert":true,"outbound":"warp"},{"ip_is_private":true,"action":"reject"}]`,
+		},
+		{
+			name:  "logical_forward_before_reject",
+			rules: `[{"type":"logical","mode":"and","rules":[{"domain_suffix":["example.org"]}],"outbound":"warp"},{"ip_is_private":true,"action":"reject"}]`,
+		},
+	}
+
+	for _, tc := range bypassCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(dir, tc.name+".json")
+			cfgJSON := fmt.Sprintf(`{
+				"inbounds": [
+					{"type": "vless", "tag": "vless-in", "listen": "::", "listen_port": 443, "users": []},
+					{"type": "vless", "tag": "other-in", "listen": "::", "listen_port": 8443, "users": []}
+				],
+				"outbounds": [
+					{"type": "direct", "tag": "direct"},
+					{"type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": 40000}
+				],
+				"route": {"rules": %s, "final": "direct"}
+			}`, tc.rules)
+			if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			eng, err := NewEngineWithRunner(core.AttachOptions{
+				ConfigPath:  cfgPath,
+				InboundTag:  "vless-in",
+				EgressProxy: testPassthroughEgress(),
+			}, core.NewTrafficHook(core.NewUserManager(0)), &fakeSingboxRunner{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := eng.Start(); err == nil || !strings.Contains(err.Error(), "bypass per-UUID egress traffic accounting") {
+				t.Fatalf("R-01 VIOLATION (%s): expected Start() to reject bypassing rule before reject, got %v", tc.name, err)
+			}
+		})
+	}
+
+	// R-01 safe case 1: Forwarding rule scoped STRICTLY to an unmanaged inbound
+	// (`other-in`) before reject is allowed when attaching only to `vless-in`.
+	unmanagedCfgPath := filepath.Join(dir, "safe_unmanaged.json")
+	unmanagedJSON := `{
+		"inbounds": [
+			{"type": "vless", "tag": "vless-in", "listen": "::", "listen_port": 443, "users": []},
+			{"type": "vless", "tag": "other-in", "listen": "::", "listen_port": 8443, "users": []}
+		],
+		"outbounds": [
+			{"type": "direct", "tag": "direct"},
+			{"type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": 40000}
+		],
+		"route": {
+			"rules": [
+				{"inbound": ["other-in"], "outbound": "warp"},
+				{"ip_is_private": true, "action": "reject"}
+			],
+			"final": "direct"
+		}
+	}`
+	if err := os.WriteFile(unmanagedCfgPath, []byte(unmanagedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	engSafe1, err := NewEngineWithRunner(core.AttachOptions{
+		ConfigPath:  unmanagedCfgPath,
+		InboundTag:  "vless-in",
+		EgressProxy: testPassthroughEgress(),
+	}, core.NewTrafficHook(core.NewUserManager(0)), &fakeSingboxRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engSafe1.Start(); err != nil {
+		t.Fatalf("expected unmanaged-inbound rule before reject to be allowed, got: %v", err)
+	}
+
+	// R-01 safe case 2: Forwarding rule placed AFTER reject is safe because
+	// injected egress rules are inserted between reject and warp.
+	orderedCfgPath := filepath.Join(dir, "safe_ordered.json")
+	orderedJSON := `{
+		"inbounds": [{"type": "vless", "tag": "vless-in", "listen": "::", "listen_port": 443, "users": []}],
+		"outbounds": [
+			{"type": "direct", "tag": "direct"},
+			{"type": "socks", "tag": "warp", "server": "127.0.0.1", "server_port": 40000}
+		],
+		"route": {
+			"rules": [
+				{"action": "sniff"},
+				{"ip_is_private": true, "action": "reject"},
+				{"domain_suffix": ["example.org"], "outbound": "warp"}
+			],
+			"final": "direct"
+		}
+	}`
+	if err := os.WriteFile(orderedCfgPath, []byte(orderedJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	userMgr := core.NewUserManager(0)
+	engSafe2, err := NewEngineWithRunner(core.AttachOptions{
+		ConfigPath:  orderedCfgPath,
+		EgressProxy: testPassthroughEgress(),
+	}, core.NewTrafficHook(userMgr), &fakeSingboxRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engSafe2.Start(); err != nil {
+		t.Fatalf("expected reject-before-warp config to succeed, got: %v", err)
+	}
+	if err := userMgr.ApplyEngine(engSafe2, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("ApplyEngine: %v", err)
+	}
+	diskBytes, _ := os.ReadFile(orderedCfgPath)
+	var disk map[string]any
+	_ = json.Unmarshal(diskBytes, &disk)
+	rules := disk["route"].(map[string]any)["rules"].([]any)
+	// Order MUST be: [0]=sniff, [1]=ip_is_private reject, [2]=egress auth_user, [3]=warp
+	if len(rules) != 4 || rules[1].(map[string]any)["action"] != "reject" || rules[2].(map[string]any)["auth_user"] == nil || rules[3].(map[string]any)["outbound"] != "warp" {
+		t.Fatalf("unexpected rule ordering for reject-before-warp: %#v", rules)
+	}
+}
+
+func TestSingboxCmdlineMatchesOnlyTargetConfigInstance(t *testing.T) {
+	dir := t.TempDir()
+	cfgA := filepath.Join(dir, "node-a.json")
+	cfgB := filepath.Join(dir, "node-b.json")
+	if err := os.WriteFile(cfgA, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgB, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// M-01: Must match ONLY the exact sing-box instance running cfgA.
+	if !cmdlineMatchesConfigPath([]string{"/usr/bin/sing-box", "run", "-c", cfgA}, "sing-box", cfgA) {
+		t.Fatal("expected -c cfgA to match")
+	}
+	if !cmdlineMatchesConfigPath([]string{"/usr/bin/sing-box", "run", "--config=" + cfgA}, "sing-box", cfgA) {
+		t.Fatal("expected --config=cfgA to match")
+	}
+	if !cmdlineMatchesConfigPath([]string{"/usr/bin/sing-box", "run", "-C", dir}, "sing-box", cfgA) {
+		t.Fatal("expected -C <parent dir> to match")
+	}
+	if cmdlineMatchesConfigPath([]string{"/usr/bin/sing-box", "run", "-c", cfgB}, "sing-box", cfgA) {
+		t.Fatal("M-01 VIOLATION: cfgB must NOT match cfgA")
+	}
+	if cmdlineMatchesConfigPath([]string{"/usr/bin/other-daemon", "run", "-c", cfgA}, "sing-box", cfgA) {
+		t.Fatal("M-01 VIOLATION: non-sing-box binary must NOT match")
+	}
+	if cmdlineMatchesConfigPath([]string{"/usr/bin/sing-box", "run", "-D", cfgA}, "sing-box", cfgA) {
+		t.Fatal("M-01 VIOLATION: non-config flag -D must NOT match")
+	}
+}
+
+func TestSingboxPreservesConfigFilePermissionsAcrossUpdateAndRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX mode bits are not enforced identically on Windows")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	original := `{"inbounds":[{"type":"vless","tag":"vless-in","listen":"::","listen_port":443,"users":[]}],"outbounds":[{"type":"direct","tag":"direct"}]}`
+	if err := os.WriteFile(cfgPath, []byte(original), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgPath, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeSingboxRunner{}
+	userMgr := core.NewUserManager(0)
+	eng, err := NewEngineWithRunner(core.AttachOptions{ConfigPath: cfgPath, EgressProxy: testPassthroughEgress()}, core.NewTrafficHook(userMgr), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := userMgr.ApplyEngine(eng, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o640 {
+		t.Fatalf("M-02 VIOLATION: expected 0640 after config update, got %04o", fi.Mode().Perm())
+	}
+
+	runner.reloadErr = fmt.Errorf("simulated reload error")
+	if err := userMgr.ApplyEngine(eng, []panelapi.User{{ID: 1, UUID: "uuid-1"}, {ID: 2, UUID: "uuid-2"}}); err == nil {
+		t.Fatal("expected reload error")
+	}
+	fiAfterRb, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fiAfterRb.Mode().Perm() != 0o640 {
+		t.Fatalf("M-02 VIOLATION: expected 0640 after rollback, got %04o", fiAfterRb.Mode().Perm())
 	}
 }

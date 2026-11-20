@@ -31,13 +31,17 @@ func (execRunner) CheckConfig(ctx context.Context, bin, configPath string) error
 	return err
 }
 
-// ReloadExternal triggers a strictly instance-scoped reload of sing-box (M-02).
-// It NEVER broadcasts `pkill -HUP -x sing-box` across unrelated instances.
+// ReloadExternal triggers a strictly instance-scoped reload of sing-box (M-01).
+// It NEVER broadcasts `pkill -HUP -x sing-box` and NEVER blindly reloads the
+// default `sing-box` systemd unit without verifying its live MainPID actually
+// serves configPath.
 // Priority order:
 //  1. SINGBOX_RELOAD_CMD env var
 //  2. SINGBOX_PID_FILE env var (signals exact PID)
-//  3. systemd unit SINGBOX_SERVICE (default "sing-box") via `systemctl reload`
-//  4. Linux `/proc/<pid>/cmdline` exact configPath match (only if exactly 1 PID matches)
+//  3. Explicit SINGBOX_SERVICE env var (`systemctl reload <svc>`)
+//  4. Default systemd unit `sing-box`, ONLY IF on Linux its MainPID `/proc/<pid>/cmdline`
+//     matches configPath
+//  5. Linux `/proc/<pid>/cmdline` exact configPath match (only if exactly 1 PID matches)
 func (execRunner) ReloadExternal(ctx context.Context, bin, configPath string) error {
 	if custom := strings.TrimSpace(os.Getenv("SINGBOX_RELOAD_CMD")); custom != "" {
 		if runtime.GOOS == "windows" {
@@ -70,18 +74,29 @@ func (execRunner) ReloadExternal(ctx context.Context, bin, configPath string) er
 		return nil
 	}
 
-	svc := strings.TrimSpace(os.Getenv("SINGBOX_SERVICE"))
-	if svc == "" {
-		svc = "sing-box"
-	}
-	if _, _, err := runCommand(ctx, "systemctl", "is-active", "--quiet", svc); err == nil {
-		if _, _, err := runCommand(ctx, "systemctl", "reload", svc); err != nil {
-			return fmt.Errorf("systemctl reload %s: %w", svc, err)
+	if explicitSvc := strings.TrimSpace(os.Getenv("SINGBOX_SERVICE")); explicitSvc != "" {
+		if _, _, err := runCommand(ctx, "systemctl", "reload", explicitSvc); err != nil {
+			return fmt.Errorf("systemctl reload %s: %w", explicitSvc, err)
 		}
 		return nil
 	}
 
+	// Only reload default `sing-box` systemd service when we can verify via
+	// Linux `/proc/<MainPID>/cmdline` that this unit actually runs configPath (M-01).
 	if runtime.GOOS == "linux" && configPath != "" {
+		if _, _, err := runCommand(ctx, "systemctl", "is-active", "--quiet", "sing-box"); err == nil {
+			if out, _, err := runCommand(ctx, "systemctl", "show", "-p", "MainPID", "--value", "sing-box"); err == nil {
+				if mainPID, err := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && mainPID > 1 {
+					if linuxPIDMatchesConfigPath(mainPID, bin, configPath) {
+						if _, _, err := runCommand(ctx, "systemctl", "reload", "sing-box"); err != nil {
+							return fmt.Errorf("systemctl reload sing-box (MainPID %d): %w", mainPID, err)
+						}
+						return nil
+					}
+				}
+			}
+		}
+
 		pids := findLinuxSingboxPIDsByConfig(bin, configPath)
 		if len(pids) == 1 {
 			proc, err := os.FindProcess(pids[0])
@@ -98,7 +113,7 @@ func (execRunner) ReloadExternal(ctx context.Context, bin, configPath string) er
 		}
 	}
 
-	return fmt.Errorf("unable to safely reload sing-box instance for config %q (systemd unit %q inactive and no unique matching PID found); set SINGBOX_SERVICE, SINGBOX_PID_FILE, or SINGBOX_RELOAD_CMD", configPath, svc)
+	return fmt.Errorf("unable to safely reload sing-box instance for config %q (no verified matching systemd unit or unique PID found); set SINGBOX_SERVICE, SINGBOX_PID_FILE, or SINGBOX_RELOAD_CMD", configPath)
 }
 
 func findLinuxSingboxPIDsByConfig(bin, configPath string) []int {
@@ -106,14 +121,7 @@ func findLinuxSingboxPIDsByConfig(bin, configPath string) []int {
 	if err != nil {
 		return nil
 	}
-	binBase := filepath.Base(bin)
-	if binBase == "" || binBase == "." {
-		binBase = "sing-box"
-	}
-	wantClean := filepath.Clean(configPath)
-	wantReal, _ := filepath.EvalSymlinks(wantClean)
 	selfPID := os.Getpid()
-
 	var matched []int
 	for _, entry := range entries {
 		if !entry.IsDir() {
@@ -123,31 +131,128 @@ func findLinuxSingboxPIDsByConfig(bin, configPath string) []int {
 		if err != nil || pid <= 1 || pid == selfPID {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		parts := bytes.Split(raw, []byte{0})
-		if len(parts) < 2 {
-			continue
-		}
-		argv0 := filepath.Base(string(parts[0]))
-		if argv0 != binBase && argv0 != "sing-box" {
-			continue
-		}
-		for _, argBytes := range parts[1:] {
-			arg := strings.TrimSpace(string(argBytes))
-			if arg == "" {
-				continue
-			}
-			argClean := filepath.Clean(arg)
-			if argClean == wantClean || (wantReal != "" && argClean == wantReal) {
-				matched = append(matched, pid)
-				break
-			}
+		if linuxPIDMatchesConfigPath(pid, bin, configPath) {
+			matched = append(matched, pid)
 		}
 	}
 	return matched
+}
+
+func linuxPIDMatchesConfigPath(pid int, bin, configPath string) bool {
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	parts := bytes.Split(raw, []byte{0})
+	argv := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(p) > 0 {
+			argv = append(argv, string(p))
+		}
+	}
+	return cmdlineMatchesConfigPath(argv, bin, configPath)
+}
+
+// cmdlineMatchesConfigPath checks whether an argv vector represents a sing-box
+// instance configured with the exact target configPath via `-c`/`--config` or
+// `-C`/`--config-directory` (matching configPath's parent directory).
+func cmdlineMatchesConfigPath(argv []string, bin, configPath string) bool {
+	if len(argv) < 2 || strings.TrimSpace(configPath) == "" {
+		return false
+	}
+	binBase := filepath.Base(strings.TrimSpace(bin))
+	if binBase == "" || binBase == "." {
+		binBase = "sing-box"
+	}
+	argv0 := filepath.Base(strings.TrimSpace(argv[0]))
+	if argv0 != binBase && argv0 != "sing-box" {
+		return false
+	}
+
+	wantClean := filepath.Clean(configPath)
+	wantAbs, _ := filepath.Abs(wantClean)
+	wantReal, _ := filepath.EvalSymlinks(wantClean)
+	wantDir := filepath.Dir(wantClean)
+	wantAbsDir := filepath.Dir(wantAbs)
+	wantRealDir := ""
+	if wantReal != "" {
+		wantRealDir = filepath.Dir(wantReal)
+	}
+
+	matchesFile := func(candidate string) bool {
+		c := filepath.Clean(strings.TrimSpace(candidate))
+		if c == "" || c == "." {
+			return false
+		}
+		if c == wantClean || (wantAbs != "" && c == wantAbs) {
+			return true
+		}
+		if cAbs, err := filepath.Abs(c); err == nil && wantAbs != "" && cAbs == wantAbs {
+			return true
+		}
+		if wantReal != "" {
+			if cReal, err := filepath.EvalSymlinks(c); err == nil && cReal == wantReal {
+				return true
+			}
+		}
+		return false
+	}
+
+	matchesDir := func(candidate string) bool {
+		c := filepath.Clean(strings.TrimSpace(candidate))
+		if c == "" || c == "." {
+			return false
+		}
+		if c == wantDir || (wantAbsDir != "" && c == wantAbsDir) {
+			return true
+		}
+		if cAbs, err := filepath.Abs(c); err == nil && wantAbsDir != "" && cAbs == wantAbsDir {
+			return true
+		}
+		if wantRealDir != "" {
+			if cReal, err := filepath.EvalSymlinks(c); err == nil && cReal == wantRealDir {
+				return true
+			}
+		}
+		return false
+	}
+
+	for i := 1; i < len(argv); i++ {
+		arg := strings.TrimSpace(argv[i])
+		switch {
+		case arg == "-c" || arg == "--config":
+			if i+1 < len(argv) {
+				i++
+				if matchesFile(argv[i]) {
+					return true
+				}
+			}
+		case strings.HasPrefix(arg, "-c="):
+			if matchesFile(strings.TrimPrefix(arg, "-c=")) {
+				return true
+			}
+		case strings.HasPrefix(arg, "--config="):
+			if matchesFile(strings.TrimPrefix(arg, "--config=")) {
+				return true
+			}
+		case arg == "-C" || arg == "--config-directory":
+			if i+1 < len(argv) {
+				i++
+				if matchesDir(argv[i]) {
+					return true
+				}
+			}
+		case strings.HasPrefix(arg, "-C="):
+			if matchesDir(strings.TrimPrefix(arg, "-C=")) {
+				return true
+			}
+		case strings.HasPrefix(arg, "--config-directory="):
+			if matchesDir(strings.TrimPrefix(arg, "--config-directory=")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func runCommand(ctx context.Context, bin string, args ...string) ([]byte, []byte, error) {

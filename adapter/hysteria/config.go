@@ -21,25 +21,137 @@ const (
 	egressOutboundName = "mini-agent-shell-egress"
 )
 
-type hysteriaConfigMeta struct {
-	AuthType        string
-	AuthURL         string
-	AuthListen      string
-	AuthPath        string
-	StatsListen     string
-	StatsSecret     string
-	Socks5Outbounds []string
-	IsJSON          bool
+type parsedOutbound struct {
+	Name           string
+	Type           string
+	Socks5Addr     string
+	Socks5Username string
+	Socks5Password string
 }
 
-func (m hysteriaConfigMeta) HasSocks5Addr(host string, port int) bool {
-	want := normalizeDialAddr(net.JoinHostPort(host, strconv.Itoa(port)))
-	for _, addr := range m.Socks5Outbounds {
-		if normalizeDialAddr(addr) == want {
+type hysteriaConfigMeta struct {
+	AuthType    string
+	AuthURL     string
+	AuthListen  string
+	AuthPath    string
+	StatsListen string
+	StatsSecret string
+	Outbounds   []parsedOutbound
+	ACLFile     string
+	ACLInline   []string
+	IsJSON      bool
+}
+
+// HasVerifiedSocks5Egress verifies that the Hysteria 2 config both defines a
+// socks5 outbound matching (host, port, user, pass) AND routes traffic to it
+// either as the default first outbound or via an active `<name>(all)` acl.inline
+// rule (M-03).
+func (m hysteriaConfigMeta) HasVerifiedSocks5Egress(host string, port int, user, pass string) (bool, string) {
+	wantAddr := normalizeDialAddr(net.JoinHostPort(host, strconv.Itoa(port)))
+	matchedIdx := -1
+	matchedName := ""
+	addrMatched := false
+
+	for i, ob := range m.Outbounds {
+		if !strings.EqualFold(strings.TrimSpace(ob.Type), "socks5") {
+			continue
+		}
+		if normalizeDialAddr(ob.Socks5Addr) != wantAddr {
+			continue
+		}
+		addrMatched = true
+		if (user != "" || pass != "") && (ob.Socks5Username != user || ob.Socks5Password != pass) {
+			continue
+		}
+		matchedIdx = i
+		matchedName = strings.TrimSpace(ob.Name)
+		break
+	}
+	if matchedIdx < 0 {
+		if addrMatched {
+			return false, fmt.Sprintf("socks5 outbound for %s has mismatched username/password credentials", wantAddr)
+		}
+		return false, fmt.Sprintf("no matching socks5 outbound found for %s", wantAddr)
+	}
+
+	if strings.TrimSpace(m.ACLFile) != "" {
+		return false, fmt.Sprintf("config uses external acl.file %q; cannot verify traffic routes to socks5 outbound %q", m.ACLFile, matchedName)
+	}
+
+	if len(m.ACLInline) > 0 {
+		wantRule := strings.ToLower(matchedName) + "(all)"
+		foundAll := false
+		for _, rule := range m.ACLInline {
+			compact := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(rule), " ", ""))
+			if compact == "" {
+				continue
+			}
+			if matchedName != "" && compact == wantRule {
+				foundAll = true
+				break
+			}
+			if compact == "direct(all)" || compact == "default(all)" {
+				return false, fmt.Sprintf("acl.inline rule %q precedes or overrides socks5 outbound %q", strings.TrimSpace(rule), matchedName)
+			}
+		}
+		if foundAll {
+			return true, ""
+		}
+		// Unmatched ACL traffic falls through to outbounds[0] in Hysteria 2.
+		if matchedIdx == 0 {
+			return true, ""
+		}
+		return false, fmt.Sprintf("socks5 outbound %q is not outbounds[0] and acl.inline has no %s(all) rule", matchedName, matchedName)
+	}
+
+	// Without ACL, Hysteria 2 routes all traffic to outbounds[0].
+	if matchedIdx == 0 {
+		return true, ""
+	}
+	defaultName := ""
+	if len(m.Outbounds) > 0 {
+		defaultName = m.Outbounds[0].Name
+	}
+	return false, fmt.Sprintf("socks5 outbound %q is at outbounds[%d] (default outbound is %q) without an acl.inline %s(all) rule", matchedName, matchedIdx, defaultName, matchedName)
+}
+
+// isConcreteListenAddr checks that addr has an explicit non-zero TCP port.
+func isConcreteListenAddr(addr string) bool {
+	v := strings.TrimSpace(addr)
+	if v == "" {
+		return false
+	}
+	_, portStr, err := net.SplitHostPort(v)
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port > 0 && port <= 65535
+}
+
+// sameBindAddress reports whether two host:port addresses refer to the same
+// port and equivalent bind host (treating loopback aliases localhost/127.0.0.1/::1
+// as equivalent).
+func sameBindAddress(a, b string) bool {
+	aNorm := normalizeDialAddr(a)
+	bNorm := normalizeDialAddr(b)
+	if aNorm == bNorm && aNorm != "" {
+		return true
+	}
+	aHost, aPort, err1 := net.SplitHostPort(aNorm)
+	bHost, bPort, err2 := net.SplitHostPort(bNorm)
+	if err1 != nil || err2 != nil || aPort != bPort || aPort == "" || aPort == "0" {
+		return false
+	}
+	isLoopback := func(h string) bool {
+		h = strings.ToLower(strings.Trim(h, "[]"))
+		if h == "localhost" {
 			return true
 		}
+		ip := net.ParseIP(h)
+		return ip != nil && ip.IsLoopback()
 	}
-	return false
+	return isLoopback(aHost) && isLoopback(bHost)
 }
 
 // MarshalConfigIR renders a core-agnostic ConfigIR into an official Hysteria 2
@@ -144,11 +256,18 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 				Secret string `json:"secret"`
 			} `json:"trafficStats"`
 			Outbounds []struct {
+				Name   string `json:"name"`
 				Type   string `json:"type"`
 				Socks5 struct {
-					Addr string `json:"addr"`
+					Addr     string `json:"addr"`
+					Username string `json:"username"`
+					Password string `json:"password"`
 				} `json:"socks5"`
 			} `json:"outbounds"`
+			ACL struct {
+				File   string   `json:"file"`
+				Inline []string `json:"inline"`
+			} `json:"acl"`
 		}
 		if err := json.Unmarshal([]byte(trimmed), &root); err != nil {
 			return hysteriaConfigMeta{}, fmt.Errorf("parse hysteria json config: %w", err)
@@ -157,10 +276,20 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 		meta.AuthURL = strings.TrimSpace(root.Auth.HTTP.URL)
 		meta.StatsListen = normalizeDialAddr(root.TrafficStats.Listen)
 		meta.StatsSecret = strings.TrimSpace(root.TrafficStats.Secret)
-		for _, ob := range root.Outbounds {
-			if strings.EqualFold(strings.TrimSpace(ob.Type), "socks5") && strings.TrimSpace(ob.Socks5.Addr) != "" {
-				meta.Socks5Outbounds = append(meta.Socks5Outbounds, normalizeDialAddr(ob.Socks5.Addr))
+		meta.ACLFile = strings.TrimSpace(root.ACL.File)
+		for _, rule := range root.ACL.Inline {
+			if r := strings.TrimSpace(rule); r != "" {
+				meta.ACLInline = append(meta.ACLInline, r)
 			}
+		}
+		for _, ob := range root.Outbounds {
+			meta.Outbounds = append(meta.Outbounds, parsedOutbound{
+				Name:           strings.TrimSpace(ob.Name),
+				Type:           strings.ToLower(strings.TrimSpace(ob.Type)),
+				Socks5Addr:     normalizeDialAddr(ob.Socks5.Addr),
+				Socks5Username: strings.TrimSpace(ob.Socks5.Username),
+				Socks5Password: strings.TrimSpace(ob.Socks5.Password),
+			})
 		}
 	} else {
 		meta = parseHysteriaYAMLSubset(trimmed)
@@ -168,7 +297,16 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 
 	if meta.AuthURL != "" {
 		if u, err := url.Parse(meta.AuthURL); err == nil && u.Host != "" {
-			meta.AuthListen = u.Host
+			authHost := u.Host
+			if _, _, splitErr := net.SplitHostPort(authHost); splitErr != nil {
+				// Standard HTTP URL without explicit port defaults to :80 (or :443 for https).
+				if strings.EqualFold(u.Scheme, "https") {
+					authHost = net.JoinHostPort(authHost, "443")
+				} else {
+					authHost = net.JoinHostPort(authHost, "80")
+				}
+			}
+			meta.AuthListen = authHost
 			if u.Path != "" {
 				meta.AuthPath = u.Path
 			} else {
@@ -179,8 +317,8 @@ func parseHysteriaConfig(raw []byte) (hysteriaConfigMeta, error) {
 	return meta, nil
 }
 
-// parseHysteriaYAMLSubset extracts the top-level `auth` and `trafficStats`
-// blocks from a standard Hysteria 2 YAML file with zero external dependencies.
+// parseHysteriaYAMLSubset extracts `auth`, `trafficStats`, `outbounds`, and
+// `acl` blocks from a standard Hysteria 2 YAML file with zero external deps.
 func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 	var meta hysteriaConfigMeta
 	type section struct {
@@ -188,23 +326,45 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 		key    string
 	}
 	var stack []section
+	stackPath := func() string {
+		parts := make([]string, 0, len(stack))
+		for _, s := range stack {
+			parts = append(parts, s.key)
+		}
+		return strings.ToLower(strings.Join(parts, "."))
+	}
 
 	for _, rawLine := range strings.Split(src, "\n") {
 		line := stripYAMLComment(rawLine)
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		indent := countLeadingSpaces(line)
+		rawIndent := countLeadingSpaces(line)
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "-") {
-			// Handle YAML list item entries such as "- name: foo" under outbounds.
+
+		if strings.HasPrefix(trimmed, "-") && (len(trimmed) == 1 || trimmed[1] == ' ' || trimmed[1] == '\t') {
+			// Sequence item belongs to the nearest parent section at indent <= rawIndent.
+			for len(stack) > 0 && stack[len(stack)-1].indent > rawIndent {
+				stack = stack[:len(stack)-1]
+			}
 			afterDash := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+			parentPath := stackPath()
+			if parentPath == "acl.inline" {
+				if val := unquoteYAMLValue(afterDash); val != "" {
+					meta.ACLInline = append(meta.ACLInline, val)
+				}
+				continue
+			}
+			if parentPath == "outbounds" {
+				meta.Outbounds = append(meta.Outbounds, parsedOutbound{})
+			}
 			if afterDash == "" {
 				continue
 			}
 			trimmed = afterDash
-			indent += 2
+			rawIndent += 2
 		}
+
 		k, v, ok := strings.Cut(trimmed, ":")
 		if !ok {
 			continue
@@ -212,7 +372,7 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 		key := strings.TrimSpace(k)
 		val := unquoteYAMLValue(strings.TrimSpace(v))
 
-		for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
+		for len(stack) > 0 && stack[len(stack)-1].indent >= rawIndent {
 			stack = stack[:len(stack)-1]
 		}
 		pathParts := make([]string, 0, len(stack)+1)
@@ -223,7 +383,7 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 		fullPath := strings.ToLower(strings.Join(pathParts, "."))
 
 		if val == "" {
-			stack = append(stack, section{indent: indent, key: key})
+			stack = append(stack, section{indent: rawIndent, key: key})
 			continue
 		}
 
@@ -236,8 +396,28 @@ func parseHysteriaYAMLSubset(src string) hysteriaConfigMeta {
 			meta.StatsListen = normalizeDialAddr(val)
 		case "trafficstats.secret":
 			meta.StatsSecret = val
+		case "acl.file":
+			meta.ACLFile = val
+		case "outbounds.name":
+			if len(meta.Outbounds) > 0 {
+				meta.Outbounds[len(meta.Outbounds)-1].Name = val
+			}
+		case "outbounds.type":
+			if len(meta.Outbounds) > 0 {
+				meta.Outbounds[len(meta.Outbounds)-1].Type = strings.ToLower(val)
+			}
 		case "outbounds.socks5.addr":
-			meta.Socks5Outbounds = append(meta.Socks5Outbounds, normalizeDialAddr(val))
+			if len(meta.Outbounds) > 0 {
+				meta.Outbounds[len(meta.Outbounds)-1].Socks5Addr = normalizeDialAddr(val)
+			}
+		case "outbounds.socks5.username":
+			if len(meta.Outbounds) > 0 {
+				meta.Outbounds[len(meta.Outbounds)-1].Socks5Username = val
+			}
+		case "outbounds.socks5.password":
+			if len(meta.Outbounds) > 0 {
+				meta.Outbounds[len(meta.Outbounds)-1].Socks5Password = val
+			}
 		}
 	}
 	return meta

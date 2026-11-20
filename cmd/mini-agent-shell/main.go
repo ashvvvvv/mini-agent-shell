@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -55,6 +56,53 @@ func redactUpstreamURL(raw string) string {
 		}
 	}
 	return u.String()
+}
+
+func resolveStateFilePath(flagVal, coreName, nodeID, hy2NodeID, topologyPath string) string {
+	v := strings.TrimSpace(flagVal)
+	if strings.EqualFold(v, "none") || v == "-" {
+		return ""
+	}
+	if v != "" {
+		return v
+	}
+	parts := []string{sanitizeFilenamePart(coreName)}
+	if id := sanitizeFilenamePart(nodeID); id != "" {
+		parts = append(parts, id)
+	}
+	if hid := sanitizeFilenamePart(hy2NodeID); hid != "" {
+		parts = append(parts, "hy2-"+hid)
+	}
+	if tp := strings.TrimSpace(topologyPath); tp != "" {
+		parts = append(parts, "topo-"+sanitizeFilenamePart(filepath.Base(tp)))
+	}
+	fileName := "mini-agent-shell-" + strings.Join(parts, "-") + ".state.json"
+
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		const rootStateDir = "/var/lib/mini-agent-shell"
+		if err := os.MkdirAll(rootStateDir, 0o700); err == nil {
+			return filepath.Join(rootStateDir, fileName)
+		}
+	}
+	userDir := filepath.Join(os.TempDir(), fmt.Sprintf("mini-agent-shell-%d", os.Getuid()))
+	return filepath.Join(userDir, fileName)
+}
+
+func sanitizeFilenamePart(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
 }
 
 // statsPoller debounces on-demand PollStats calls from /stats queries so rapid
@@ -126,14 +174,17 @@ func serveStats(ctx context.Context, listen string, h *core.TrafficHook, poller 
 			var status, contentType, body string
 			switch {
 			case strings.HasPrefix(request.target, "/stats"):
+				if strings.Contains(request.target, "reset=") {
+					status, contentType, body = "403 Forbidden", "text/plain", "stats reset is disabled; stats API is read-only"
+					break
+				}
 				poller.Poll(ctx)
-				reset := strings.Contains(request.target, "reset=1")
 				delta := strings.Contains(request.target, "delta=1")
 				var payload any
 				if delta {
 					payload = h.SnapshotDelta()
 				} else {
-					payload = h.Snapshot(reset)
+					payload = h.Snapshot(false)
 				}
 				data, err := json.Marshal(payload)
 				if err != nil {
@@ -299,7 +350,8 @@ func main() {
 	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress control proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps, -upstream, or -egress-user-passthrough is set)")
 	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
 	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray & singbox; injects $USER for patched mita)")
-	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local stats API listen addr; empty disables; supports unix:/path.sock")
+	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local read-only stats API listen addr; empty disables; supports unix:/path.sock")
+	stateFile := flag.String("state-file", "", "path to crash-recoverable pending traffic checkpoint file (empty uses per-instance default in temp dir; set 'none' to disable)")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
 	panelToken := flag.String("panel-token", "", "Panel API node token")
@@ -395,6 +447,16 @@ func main() {
 
 	userManager := core.NewUserManagerWithOptions(*nodeRateMbps, caps.UserRateLimit)
 	h := core.NewTrafficHook(userManager)
+
+	var checkpoint *core.TrafficCheckpoint
+	if resolvedState := resolveStateFilePath(*stateFile, driver.Name(), *panelNodeID, *panelHY2NodeID, *topologyPath); resolvedState != "" {
+		checkpoint = core.NewTrafficCheckpoint(resolvedState)
+		if restored, err := checkpoint.Load(h); err != nil {
+			log.Printf("load traffic checkpoint %s warning: %v", resolvedState, err)
+		} else if restored > 0 {
+			log.Printf("restored %d pending traffic entry(s) from checkpoint %s", restored, resolvedState)
+		}
+	}
 
 	// Start pure-stdlib local SOCKS5 egress control & rate-limiting hub when
 	// node rate limiting, chained upstream, per-UUID passthrough, or explicit
@@ -508,14 +570,36 @@ func main() {
 		panel = panelapi.LocalUsers{Path: *users}
 	}
 
+	if checkpoint != nil {
+		go func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := checkpoint.Save(h.SnapshotDelta()); err != nil {
+						log.Printf("periodic checkpoint save warning: %v", err)
+					}
+				}
+			}
+		}()
+	}
+
 	var syncer *panelapi.Syncer
 	var syncerDone <-chan struct{}
 	if panel != nil {
+		var persistFn func(map[string]map[string][2]int64) error
+		if checkpoint != nil {
+			persistFn = checkpoint.Save
+		}
 		syncer = &panelapi.Syncer{
 			Panel:          panel,
 			BeforeSnapshot: engine.PollStats,
 			Snapshot:       h.SnapshotDelta,
 			Commit:         h.CommitSnapshot,
+			PersistPending: persistFn,
 			Users:          newPanelUsersCallback(*topologyPath != "", userManager, h, engine),
 			Every:          *panelEvery,
 		}
@@ -536,5 +620,7 @@ func main() {
 		flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		syncer.FinalFlush(flushCtx)
 		cancel()
+	} else if checkpoint != nil {
+		_ = checkpoint.Save(h.SnapshotDelta())
 	}
 }
