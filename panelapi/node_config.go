@@ -76,6 +76,7 @@ type NodeConfig struct {
 	NetworkSettings       any                `json:"network_settings,omitempty"`
 	TLS                   int                `json:"tls,omitempty"`
 	Flow                  string             `json:"flow,omitempty"`
+	FlowDefined           bool               `json:"-"`
 	Decryption            *string            `json:"decryption,omitempty"`
 	Encryption            string             `json:"encryption,omitempty"`
 	EncryptionSettings    EncryptionSettings `json:"encryption_settings,omitempty"`
@@ -363,27 +364,45 @@ func (c *Client) FetchNodeConfig(ctx context.Context) (NodeConfig, error) {
 	return cfg, nil
 }
 
+func jsonObjectHasKey(raw json.RawMessage, key string) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	_, ok := fields[key]
+	return ok
+}
+
 func decodeNodeConfig(raw json.RawMessage) (NodeConfig, error) {
 	var cfg NodeConfig
 	if err := json.Unmarshal(raw, &cfg); err == nil && (cfg.Protocol != "" || cfg.ServerPort != 0) {
+		cfg.FlowDefined = jsonObjectHasKey(raw, "flow")
 		if cfg.TLSSettingsBack != nil && cfg.TLSSettings.ServerName == "" && cfg.TLSSettings.PrivateKey == "" {
 			cfg.TLSSettings = *cfg.TLSSettingsBack
 		}
 		return cfg, nil
 	}
 	var wrapped struct {
-		Data NodeConfig `json:"data"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &wrapped); err != nil {
 		return NodeConfig{}, err
 	}
-	if wrapped.Data.Protocol == "" && wrapped.Data.ServerPort == 0 {
+	if len(wrapped.Data) == 0 {
 		return NodeConfig{}, fmt.Errorf("panel api config response missing node config")
 	}
-	if wrapped.Data.TLSSettingsBack != nil && wrapped.Data.TLSSettings.ServerName == "" && wrapped.Data.TLSSettings.PrivateKey == "" {
-		wrapped.Data.TLSSettings = *wrapped.Data.TLSSettingsBack
+	var dataCfg NodeConfig
+	if err := json.Unmarshal(wrapped.Data, &dataCfg); err != nil {
+		return NodeConfig{}, err
 	}
-	return wrapped.Data, nil
+	if dataCfg.Protocol == "" && dataCfg.ServerPort == 0 {
+		return NodeConfig{}, fmt.Errorf("panel api config response missing node config")
+	}
+	dataCfg.FlowDefined = jsonObjectHasKey(wrapped.Data, "flow")
+	if dataCfg.TLSSettingsBack != nil && dataCfg.TLSSettings.ServerName == "" && dataCfg.TLSSettings.PrivateKey == "" {
+		dataCfg.TLSSettings = *dataCfg.TLSSettingsBack
+	}
+	return dataCfg, nil
 }
 
 func ProbeNodeConfig(ctx context.Context, baseURL, token, nodeID string) (string, NodeConfig, error) {

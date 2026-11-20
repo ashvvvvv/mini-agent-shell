@@ -21,16 +21,26 @@ type EgressEndpoint struct {
 	UserPassthrough bool // If true, external core passes real session username (e.g. "$USER") for per-UUID auth/stats/rate-limit/kick
 }
 
+// FlowOverride carries an explicit VLESS flow value resolved from an
+// authoritative source (such as the panel's UniProxy/config API).
+// Set distinguishes an explicit empty flow ("") from "unspecified".
+type FlowOverride struct {
+	Flow string
+	Set  bool
+}
+
 // AttachOptions configures how a sidecar Driver attaches to (or optionally
 // launches) an existing official proxy core binary on the host.
 type AttachOptions struct {
-	ConfigPath  string          // Optional base core config path; empty = inspect live running core in attach mode
-	BinaryPath  string          // Path to host official binary (e.g. "mita", "/usr/bin/mita", "xray")
-	APIAddr     string          // Optional external core control API address (e.g. "127.0.0.1:10085" for xray)
-	ExecStart   string          // Optional startup command if the core is not managed externally by systemd
-	InboundTag  string          // Optional logical inbound tag for traffic attribution (default core-specific)
-	EgressProxy *EgressEndpoint // Optional local SOCKS5 rate-limiting proxy managed by the shell
-	HY2Tuning   HY2Tuning       // Optional Hysteria2 bandwidth overrides for hysteria adapters
+	ConfigPath       string                  // Optional base core config path; empty = inspect live running core in attach mode
+	BinaryPath       string                  // Path to host official binary (e.g. "mita", "/usr/bin/mita", "xray")
+	APIAddr          string                  // Optional external core control API address (e.g. "127.0.0.1:10085" for xray)
+	ExecStart        string                  // Optional startup command if the core is not managed externally by systemd
+	InboundTag       string                  // Optional logical inbound tag for traffic attribution (default core-specific)
+	EgressProxy      *EgressEndpoint         // Optional local SOCKS5 rate-limiting proxy managed by the shell
+	HY2Tuning        HY2Tuning               // Optional Hysteria2 bandwidth overrides for hysteria adapters
+	InboundFlows     map[string]FlowOverride // Optional per-inbound VLESS flow overrides (e.g. from panel UniProxy/config)
+	DefaultVLESSFlow FlowOverride            // Optional single-inbound VLESS flow override when managing one inbound
 }
 
 // Engine is the runtime sidecar controller contract wrapping an existing

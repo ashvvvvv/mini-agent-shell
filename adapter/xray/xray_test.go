@@ -565,3 +565,254 @@ func TestMarshalXrayConfigIRSingleAndTopology(t *testing.T) {
 		t.Fatalf("expected FinalOutbound=block to be promoted to outbounds[0], got %#v", topoOuts[0])
 	}
 }
+
+func TestXrayRealityVLESSEncryptionUsersFlowAndNetwork(t *testing.T) {
+	uUUID := "dddddddd-1111-2222-3333-444444444444"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [
+				{
+					"tag": "sni-demux-443",
+					"receiverSettings": {"portList": 443},
+					"proxySettings": {"_TypedMessage_": "xray.proxy.dokodemo.Config"}
+				},
+				{
+					"tag": "vless-reality-enc-in",
+					"receiverSettings": {
+						"portList": 10441,
+						"streamSettings": {
+							"protocolName": "tcp",
+							"securityType": "xray.transport.internet.reality.Config"
+						}
+					},
+					"proxySettings": {
+						"_TypedMessage_": "xray.proxy.vless.inbound.Config",
+						"decryption": "test-vless-decryption-key-placeholder"
+					}
+				},
+				{
+					"tag": "vless-xhttp-in",
+					"receiverSettings": {
+						"portList": 10442,
+						"streamSettings": {
+							"protocolName": "splithttp",
+							"securityType": "xray.transport.internet.reality.Config"
+						}
+					},
+					"proxySettings": {
+						"_TypedMessage_": "xray.proxy.vless.inbound.Config",
+						"decryption": "none"
+					}
+				},
+				{
+					"tag": "vless-users-proto-in",
+					"receiverSettings": {
+						"portList": 10443,
+						"streamSettings": {
+							"protocolName": "tcp"
+						}
+					},
+					"proxySettings": {
+						"_TypedMessage_": "xray.proxy.vless.inbound.Config",
+						"decryption": "test-vless-decryption-key-placeholder",
+						"users": [
+							{
+								"email": "seed@local",
+								"account": {
+									"_TypedMessage_": "xray.proxy.vless.Account",
+									"flow": "xtls-rprx-vision-udp443",
+									"id": "00000000-0000-0000-0000-000000000000"
+								}
+							}
+						]
+					}
+				}
+			]
+		}`,
+		statsJSON: `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u := panelapi.User{ID: 1, UUID: uUUID}
+	if err := userMgr.ApplyEngineByInbound(engine, map[string][]panelapi.User{
+		"vless-reality-enc-in":         {u},
+		"vless-xhttp-in":       {u},
+		"vless-users-proto-in": {u},
+	}); err != nil {
+		t.Fatalf("ApplyEngineByInbound: %v", err)
+	}
+
+	gotFlow := map[string]string{}
+	for _, p := range runner.aduPayloads {
+		inb := p["inbounds"].([]any)[0].(map[string]any)
+		tag := inb["tag"].(string)
+		c0 := inb["settings"].(map[string]any)["clients"].([]any)[0].(map[string]any)
+		if f, ok := c0["flow"].(string); ok {
+			gotFlow[tag] = f
+		} else {
+			gotFlow[tag] = ""
+		}
+	}
+	if gotFlow["vless-reality-enc-in"] != "xtls-rprx-vision" {
+		t.Fatalf("vless-reality-enc-in (REALITY + VLESS Encryption + tcp) flow = %q, want xtls-rprx-vision", gotFlow["vless-reality-enc-in"])
+	}
+	if gotFlow["vless-xhttp-in"] != "" {
+		t.Fatalf("vless-xhttp-in (REALITY + splithttp) flow = %q, want empty", gotFlow["vless-xhttp-in"])
+	}
+	if gotFlow["vless-users-proto-in"] != "xtls-rprx-vision-udp443" {
+		t.Fatalf("vless-users-proto-in (protobuf users[].account.flow) flow = %q, want xtls-rprx-vision-udp443", gotFlow["vless-users-proto-in"])
+	}
+}
+
+func TestXrayPanelFlowOverrideAndSelfHealLiveUsers(t *testing.T) {
+	uUUID := "eeeeeeee-1111-2222-3333-444444444444"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [
+				{
+					"tag": "vless-plain-enc-in",
+					"receiverSettings": {
+						"portList": 10441,
+						"streamSettings": {"protocolName": "tcp"}
+					},
+					"proxySettings": {
+						"_TypedMessage_": "xray.proxy.vless.inbound.Config",
+						"decryption": "test-vless-decryption-key-placeholder"
+					}
+				},
+				{
+					"tag": "vless-explicit-empty-in",
+					"receiverSettings": {
+						"portList": 10442,
+						"streamSettings": {
+							"protocolName": "tcp",
+							"securityType": "xray.transport.internet.reality.Config"
+						}
+					},
+					"proxySettings": {
+						"_TypedMessage_": "xray.proxy.vless.inbound.Config",
+						"decryption": "none"
+					}
+				}
+			]
+		}`,
+		// Simulate previously mis-synced user with flow="" on vless-plain-enc-in.
+		inboundUsersJSON: map[string]string{
+			"vless-plain-enc-in": `{
+				"users": [{
+					"email": "vless-plain-enc-in|` + uUUID + `",
+					"account": {"_TypedMessage_": "xray.proxy.vless.Account", "id": "` + uUUID + `"}
+				}]
+			}`,
+			"vless-explicit-empty-in": `{}`,
+		},
+		statsJSON: `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+		InboundFlows: map[string]core.FlowOverride{
+			"vless-plain-enc-in":      {Flow: "xtls-rprx-vision", Set: true},
+			"vless-explicit-empty-in": {Flow: "", Set: true},
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u := panelapi.User{ID: 7, UUID: uUUID}
+	if err := userMgr.ApplyEngineByInbound(engine, map[string][]panelapi.User{
+		"vless-plain-enc-in":      {u},
+		"vless-explicit-empty-in": {u},
+	}); err != nil {
+		t.Fatalf("ApplyEngineByInbound: %v", err)
+	}
+
+	// Mismatched existing user on vless-plain-enc-in must be removed and re-added with xtls-rprx-vision.
+	if len(runner.rmuCalls) != 1 || !strings.Contains(strings.Join(runner.rmuCalls[0], " "), "vless-plain-enc-in|"+uUUID) {
+		t.Fatalf("expected rmu to self-heal mismatched flow user, got %v", runner.rmuCalls)
+	}
+	gotFlow := map[string]string{}
+	for _, p := range runner.aduPayloads {
+		inb := p["inbounds"].([]any)[0].(map[string]any)
+		tag := inb["tag"].(string)
+		c0 := inb["settings"].(map[string]any)["clients"].([]any)[0].(map[string]any)
+		if f, ok := c0["flow"].(string); ok {
+			gotFlow[tag] = f
+		} else {
+			gotFlow[tag] = ""
+		}
+	}
+	if gotFlow["vless-plain-enc-in"] != "xtls-rprx-vision" {
+		t.Fatalf("vless-plain-enc-in flow = %q, want xtls-rprx-vision", gotFlow["vless-plain-enc-in"])
+	}
+	if gotFlow["vless-explicit-empty-in"] != "" {
+		t.Fatalf("vless-explicit-empty-in flow = %q, want empty (explicit panel override)", gotFlow["vless-explicit-empty-in"])
+	}
+}
+
+func TestParseConfigFileMetaDokodemoDemuxAndVLESSEnc(t *testing.T) {
+	raw := []byte(`{
+		"api": {"tag": "api", "services": ["HandlerService", "StatsService"]},
+		"inbounds": [
+			{
+				"tag": "sni-demux-443",
+				"listen": "0.0.0.0",
+				"port": 443,
+				"protocol": "dokodemo-door"
+			},
+			{
+				"tag": "api",
+				"listen": "127.0.0.1",
+				"port": 10085,
+				"protocol": "dokodemo-door"
+			},
+			{
+				"tag": "vless-reality-enc-in",
+				"listen": "127.0.0.1",
+				"port": 10441,
+				"protocol": "vless",
+				"settings": {
+					"clients": [],
+					"decryption": "mlkem768x25519plus.native.600s.testkey"
+				},
+				"streamSettings": {
+					"network": "tcp",
+					"security": "reality"
+				}
+			}
+		]
+	}`)
+	meta, err := parseConfigFileMeta(raw)
+	if err != nil {
+		t.Fatalf("parseConfigFileMeta: %v", err)
+	}
+	if meta.APIAddr != "127.0.0.1:10085" {
+		t.Fatalf("APIAddr = %q, want 127.0.0.1:10085 (must not be hijacked by sni-demux-443)", meta.APIAddr)
+	}
+	inb, ok := meta.Inbounds["vless-reality-enc-in"]
+	if !ok {
+		t.Fatalf("missing vless-reality-enc-in in parsed meta: %+v", meta.Inbounds)
+	}
+	if inb.Flow != "xtls-rprx-vision" {
+		t.Fatalf("vless-reality-enc-in Flow = %q, want xtls-rprx-vision", inb.Flow)
+	}
+}

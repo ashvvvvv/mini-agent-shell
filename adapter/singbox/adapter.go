@@ -157,6 +157,18 @@ func (e *Engine) Start() error {
 	if len(order) == 0 {
 		return fmt.Errorf("no manageable proxy inbounds found in sing-box config %q", e.configPath)
 	}
+	for _, tag := range order {
+		in := byTag[tag]
+		if in.Type == "vless" {
+			if ov, ok := e.opts.InboundFlows[tag]; ok && ov.Set {
+				in.Flow = strings.TrimSpace(ov.Flow)
+				byTag[tag] = in
+			} else if len(order) == 1 && e.opts.DefaultVLESSFlow.Set {
+				in.Flow = strings.TrimSpace(e.opts.DefaultVLESSFlow.Flow)
+				byTag[tag] = in
+			}
+		}
+	}
 	// R-01: Fail fast on startup if an existing forwarding rule ahead of reject
 	// rules would allow managed-inbound traffic to bypass egress accounting.
 	if e.opts.EgressProxy != nil {

@@ -87,10 +87,10 @@ type Engine struct {
 	mu           sync.Mutex
 	inbounds     map[string]inboundMeta
 	inboundOrder []string
-	liveUsers    map[string]map[string]struct{} // tag -> initial live emails before first sync
-	synced       map[string]bool                // tag -> whether initial full reconciliation completed
-	egressUsers  map[string]struct{}            // emails with dynamically injected per-user outbound+rule
-	dollarUser   bool                           // optional O(1) "$USER" mode for patched xray (XRAY_EGRESS_DOLLAR_USER=1)
+	liveUsers    map[string]map[string]liveInboundUser // tag -> initial live users before first sync
+	synced       map[string]bool                       // tag -> whether initial full reconciliation completed
+	egressUsers  map[string]struct{}                   // emails with dynamically injected per-user outbound+rule
+	dollarUser   bool                                  // optional O(1) "$USER" mode for patched xray (XRAY_EGRESS_DOLLAR_USER=1)
 	managedCmd   *exec.Cmd
 }
 
@@ -113,7 +113,7 @@ func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner
 		runner:      runner,
 		tracker:     NewMetricsTracker(),
 		inbounds:    make(map[string]inboundMeta),
-		liveUsers:   make(map[string]map[string]struct{}),
+		liveUsers:   make(map[string]map[string]liveInboundUser),
 		synced:      make(map[string]bool),
 		egressUsers: make(map[string]struct{}),
 		dollarUser:  strings.TrimSpace(os.Getenv("XRAY_EGRESS_DOLLAR_USER")) == "1",
@@ -173,7 +173,7 @@ func (e *Engine) Start() error {
 		return fmt.Errorf("discover live xray inbounds: %w", err)
 	}
 
-	// Merge static config metadata where live `lsi` doesn't carry flow/method/port.
+	// Merge static config metadata where live `lsi` doesn't carry flow/method/port/network.
 	byTag := make(map[string]inboundMeta, len(discovered))
 	order := make([]string, 0, len(discovered))
 	for _, m := range discovered {
@@ -181,7 +181,10 @@ func (e *Engine) Start() error {
 			if m.Port == 0 {
 				m.Port = cm.Port
 			}
-			if m.Flow == "" {
+			if !m.FlowExplicit && cm.FlowExplicit {
+				m.Flow = cm.Flow
+				m.FlowExplicit = true
+			} else if m.Flow == "" && cm.Flow != "" {
 				m.Flow = cm.Flow
 			}
 			if m.Decryption == "" {
@@ -192,6 +195,9 @@ func (e *Engine) Start() error {
 			}
 			if m.ServerKey == "" {
 				m.ServerKey = cm.ServerKey
+			}
+			if m.Network == "" {
+				m.Network = cm.Network
 			}
 			if !m.IsReality {
 				m.IsReality = cm.IsReality
@@ -213,12 +219,9 @@ func (e *Engine) Start() error {
 		return fmt.Errorf("no manageable proxy inbounds discovered from xray API %s (ensure api HandlerService/StatsService/RoutingService and at least one inbound exist)", e.apiAddr)
 	}
 
-	e.inbounds = byTag
-	e.inboundOrder = order
-
 	// 3. Snapshot existing live users per inbound so first panel sync can cleanly
-	//    remove stale users and avoid duplicate-user add errors.
-	for _, tag := range e.inboundOrder {
+	//    remove stale users, heal mismatched VLESS flows, and avoid duplicate adds.
+	for _, tag := range order {
 		rawUsers, err := e.runAPI(ctx, "inbounduser", "-tag="+tag)
 		if err == nil {
 			if existing, parseErr := parseInboundUsersJSON(rawUsers); parseErr == nil {
@@ -226,6 +229,44 @@ func (e *Engine) Start() error {
 			}
 		}
 	}
+
+	// Finalize per-inbound VLESS flow precedence:
+	//   1. Authoritative panel override (InboundFlows[tag] or single-inbound DefaultVLESSFlow)
+	//   2. Explicit flow from live `lsi` users/clients or static `-config`
+	//   3. Non-empty live flow observed in `xray api inbounduser`
+	//   4. REALITY + raw TCP heuristic ("xtls-rprx-vision", including with VLESS Encryption)
+	for _, tag := range order {
+		m := byTag[tag]
+		if m.Protocol == "vless" {
+			if !m.FlowExplicit {
+				for _, u := range e.liveUsers[tag] {
+					if u.Flow != "" {
+						m.Flow = u.Flow
+						m.FlowExplicit = true
+						break
+					}
+				}
+			}
+			if !m.FlowExplicit {
+				if m.IsReality && isVisionCapableNetwork(m.Network) {
+					m.Flow = "xtls-rprx-vision"
+				} else {
+					m.Flow = ""
+				}
+			}
+			if ov, ok := e.opts.InboundFlows[tag]; ok && ov.Set {
+				m.Flow = strings.TrimSpace(ov.Flow)
+				m.FlowExplicit = true
+			} else if len(order) == 1 && e.opts.DefaultVLESSFlow.Set {
+				m.Flow = strings.TrimSpace(e.opts.DefaultVLESSFlow.Flow)
+				m.FlowExplicit = true
+			}
+			byTag[tag] = m
+		}
+	}
+
+	e.inbounds = byTag
+	e.inboundOrder = order
 
 	// 4. Clean up any stale mini-agent-shell-* routing rules & outbounds left
 	//    over from a previous shell run, then hot-inject shared egress if needed.
@@ -331,18 +372,29 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 					toRemoveEmails = append(toRemoveEmails, existingEmail)
 				}
 			}
-			sort.Strings(toRemoveEmails)
 
+			flowMismatchCount := 0
 			for _, em := range desiredOrder {
 				u := desiredByEmail[em]
-				if _, exists := live[em]; !exists {
+				existing, exists := live[em]
+				if !exists {
 					toAddUsers = append(toAddUsers, u)
+				} else if meta.Protocol == "vless" && existing.HasAccount && existing.Flow != meta.Flow {
+					// Reconcile existing live VLESS user whose active flow differs from
+					// the desired inbound flow (e.g. healing a prior flow="" sync).
+					toRemoveEmails = append(toRemoveEmails, em)
+					toAddUsers = append(toAddUsers, u)
+					flowMismatchCount++
 				}
 				if perUserEgress {
 					if _, hasRule := e.egressUsers[em]; !hasRule {
 						egressAddUsers = append(egressAddUsers, u)
 					}
 				}
+			}
+			sort.Strings(toRemoveEmails)
+			if flowMismatchCount > 0 {
+				log.Printf("xray inbound %q: reconciling %d existing user(s) to flow=%q", tag, flowMismatchCount, meta.Flow)
 			}
 		} else {
 			removed, added := core.UserChanges(old, next)

@@ -222,6 +222,73 @@ func groupNodeUsers(nodes []panelapi.NodeSpec, usersByNode map[string][]panelapi
 	return out
 }
 
+// resolvePanelVLESSFlows performs a best-effort lookup of Xboard/UniProxy node
+// configs in attach mode so VLESS inbounds inherit the panel's authoritative
+// `flow` (e.g. "xtls-rprx-vision", "xtls-rprx-vision-udp443", or explicit "")
+// even when attaching without `-config` or with empty `clients: []`.
+func resolvePanelVLESSFlows(
+	ctx context.Context,
+	panelURL, panelToken string,
+	topologyNodes []panelapi.NodeSpec,
+	topologyAttach bool,
+	panelNodeID, resolvedNodeType, resolvedInboundTag string,
+) (map[string]core.FlowOverride, core.FlowOverride) {
+	if strings.TrimSpace(panelURL) == "" || strings.TrimSpace(panelToken) == "" {
+		return nil, core.FlowOverride{}
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var inboundFlows map[string]core.FlowOverride
+	var defaultFlow core.FlowOverride
+
+	if len(topologyNodes) > 0 {
+		if !topologyAttach {
+			return nil, core.FlowOverride{}
+		}
+		for _, node := range topologyNodes {
+			if node.PanelNodeType() != "vless" {
+				continue
+			}
+			cfg, err := panelapi.NewNodeClient(panelURL, panelToken, node).FetchNodeConfig(fetchCtx)
+			if err != nil {
+				log.Printf("fetch panel config for %s (using core metadata fallback): %v", node.Key(), err)
+				continue
+			}
+			if cfg.FlowDefined || strings.TrimSpace(cfg.Flow) != "" {
+				if inboundFlows == nil {
+					inboundFlows = make(map[string]core.FlowOverride)
+				}
+				inboundFlows[node.InboundTag()] = core.FlowOverride{
+					Flow: strings.TrimSpace(cfg.Flow),
+					Set:  true,
+				}
+			}
+		}
+		return inboundFlows, defaultFlow
+	}
+
+	if strings.TrimSpace(panelNodeID) != "" && core.NormalizeNodeMode(resolvedNodeType) == "vless" {
+		cfg, err := panelapi.NewClient(panelURL, panelToken, panelNodeID, "vless").FetchNodeConfig(fetchCtx)
+		if err != nil {
+			log.Printf("fetch panel config for vless:%s (using core metadata fallback): %v", panelNodeID, err)
+			return nil, core.FlowOverride{}
+		}
+		if cfg.FlowDefined || strings.TrimSpace(cfg.Flow) != "" {
+			defaultFlow = core.FlowOverride{
+				Flow: strings.TrimSpace(cfg.Flow),
+				Set:  true,
+			}
+			if resolvedInboundTag != "" {
+				inboundFlows = map[string]core.FlowOverride{
+					resolvedInboundTag: defaultFlow,
+				}
+			}
+		}
+	}
+	return inboundFlows, defaultFlow
+}
+
 func runCapabilities(args []string) int {
 	fs := flag.NewFlagSet("capabilities", flag.ContinueOnError)
 	coreName := fs.String("core", "mita", "external core adapter name")
@@ -458,6 +525,11 @@ func main() {
 			egressSrv.Addr(), redactUpstreamURL(*upstream), *nodeRateMbps, effectiveUserPassthrough)
 	}
 
+	inboundFlows, defaultVLESSFlow := resolvePanelVLESSFlows(
+		ctx, *panelURL, *panelToken, topologyNodes, *topologyAttach,
+		*panelNodeID, resolvedNodeType, resolvedInboundTag,
+	)
+
 	hy2TuningEnabled := *hy2UpMbps > 0 || *hy2DownMbps > 0 || *hy2IgnoreClientBandwidth || *hy2BrutalDebug
 	engine, err := driver.NewEngine(core.AttachOptions{
 		ConfigPath:  configPath,
@@ -473,6 +545,8 @@ func main() {
 			IgnoreClientBandwidth: *hy2IgnoreClientBandwidth,
 			BrutalDebug:           *hy2BrutalDebug,
 		},
+		InboundFlows:     inboundFlows,
+		DefaultVLESSFlow: defaultVLESSFlow,
 	}, h)
 	if err != nil {
 		if egressSrv != nil {

@@ -291,3 +291,55 @@ func TestBuildSingleNodeAndTopologyIR_AnyTLS(t *testing.T) {
 		t.Fatalf("ValidateTopologyCapabilities anytls: %v", err)
 	}
 }
+
+func TestBuildSingleNodeIR_VLESSFlowWithEncryptionAndNetworks(t *testing.T) {
+	baseTLS := panelapi.TLSSettings{
+		ServerName: "example.com",
+		PrivateKey: "reality-priv",
+	}
+
+	// 1. VLESS Encryption + REALITY + TCP with unspecified flow -> defaults to xtls-rprx-vision.
+	ir1, err := BuildSingleNodeIR(panelapi.NodeConfig{
+		Protocol:    "vless",
+		ServerPort:  443,
+		Network:     "tcp",
+		Encryption:  "mlkem768x25519plus.native.600s.testkey",
+		TLSSettings: baseTLS,
+	}, XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "c1.json")})
+	if err != nil {
+		t.Fatalf("case 1: %v", err)
+	}
+	if ir1.Inbounds[0].Flow != "xtls-rprx-vision" {
+		t.Fatalf("case 1: Flow = %q, want xtls-rprx-vision", ir1.Inbounds[0].Flow)
+	}
+
+	// 2. Explicit empty flow from panel (FlowDefined=true) must be respected.
+	ir2, err := BuildSingleNodeIR(panelapi.NodeConfig{
+		Protocol:    "vless",
+		ServerPort:  443,
+		Network:     "tcp",
+		Flow:        "",
+		FlowDefined: true,
+		TLSSettings: baseTLS,
+	}, XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "c2.json")})
+	if err != nil {
+		t.Fatalf("case 2: %v", err)
+	}
+	if ir2.Inbounds[0].Flow != "" {
+		t.Fatalf("case 2: Flow = %q, want empty", ir2.Inbounds[0].Flow)
+	}
+
+	// 3. Non-TCP transport (xhttp/ws/grpc) must NOT force xtls-rprx-vision.
+	ir3, err := BuildSingleNodeIR(panelapi.NodeConfig{
+		Protocol:    "vless",
+		ServerPort:  443,
+		Network:     "xhttp",
+		TLSSettings: baseTLS,
+	}, XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "c3.json")})
+	if err != nil {
+		t.Fatalf("case 3: %v", err)
+	}
+	if ir3.Inbounds[0].Flow != "" {
+		t.Fatalf("case 3: Flow = %q, want empty for xhttp", ir3.Inbounds[0].Flow)
+	}
+}

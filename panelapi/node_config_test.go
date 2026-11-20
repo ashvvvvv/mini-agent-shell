@@ -59,3 +59,55 @@ func TestResolveVLESSDecryptionDefaultsToNone(t *testing.T) {
 		t.Fatalf("decryption = %q, want none", dec)
 	}
 }
+
+func TestDecodeNodeConfigFlowDefined(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantFlow    string
+		wantDefined bool
+	}{
+		{
+			name:        "explicit vision",
+			raw:         `{"protocol":"vless","server_port":443,"flow":"xtls-rprx-vision"}`,
+			wantFlow:    "xtls-rprx-vision",
+			wantDefined: true,
+		},
+		{
+			name:        "explicit empty",
+			raw:         `{"protocol":"vless","server_port":443,"flow":""}`,
+			wantFlow:    "",
+			wantDefined: true,
+		},
+		{
+			name:        "explicit null",
+			raw:         `{"protocol":"vless","server_port":443,"flow":null}`,
+			wantFlow:    "",
+			wantDefined: true,
+		},
+		{
+			name:        "omitted",
+			raw:         `{"protocol":"vless","server_port":443}`,
+			wantFlow:    "",
+			wantDefined: false,
+		},
+		{
+			name:        "wrapped data explicit vision",
+			raw:         `{"data":{"protocol":"vless","server_port":443,"flow":"xtls-rprx-vision"}}`,
+			wantFlow:    "xtls-rprx-vision",
+			wantDefined: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := decodeNodeConfig([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("decodeNodeConfig: %v", err)
+			}
+			if cfg.Flow != tc.wantFlow || cfg.FlowDefined != tc.wantDefined {
+				t.Fatalf("got Flow=%q FlowDefined=%v, want Flow=%q FlowDefined=%v",
+					cfg.Flow, cfg.FlowDefined, tc.wantFlow, tc.wantDefined)
+			}
+		})
+	}
+}

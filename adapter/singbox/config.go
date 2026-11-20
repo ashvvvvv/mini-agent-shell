@@ -345,8 +345,14 @@ func detectVLESSFlow(inb map[string]any, typ string) string {
 			}
 		}
 	}
-	// If REALITY is enabled and no explicit flow was present on an empty users list,
-	// default to xtls-rprx-vision (matching Xboard VLESS+REALITY subscriptions).
+	// If REALITY is enabled over raw TCP (no framed transport such as ws/grpc/http/httpupgrade)
+	// and no explicit flow was present on an empty users list, default to xtls-rprx-vision
+	// (matching Xboard VLESS+REALITY subscriptions).
+	if trObj, ok := inb["transport"].(map[string]any); ok {
+		if trType := strings.TrimSpace(stringField(trObj, "type")); trType != "" {
+			return ""
+		}
+	}
 	if tlsObj, ok := inb["tls"].(map[string]any); ok {
 		if realityObj, ok := tlsObj["reality"].(map[string]any); ok {
 			if enabled, ok := realityObj["enabled"].(bool); ok && enabled {

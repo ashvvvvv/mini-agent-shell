@@ -704,3 +704,64 @@ func TestSingboxPreservesConfigFilePermissionsAcrossUpdateAndRollback(t *testing
 		t.Fatalf("M-02 VIOLATION: expected 0640 after rollback, got %04o", fiAfterRb.Mode().Perm())
 	}
 }
+
+func TestSingboxVLESSFlowRespectsTransportAndPanelOverride(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := `{
+		"inbounds": [
+			{
+				"type": "vless",
+				"tag": "vless-ws-reality",
+				"listen": "::",
+				"listen_port": 443,
+				"users": [],
+				"transport": {"type": "ws", "path": "/ws"},
+				"tls": {"enabled": true, "reality": {"enabled": true}}
+			},
+			{
+				"type": "vless",
+				"tag": "vless-override",
+				"listen": "::",
+				"listen_port": 8443,
+				"users": [],
+				"tls": {"enabled": true, "reality": {"enabled": true}}
+			}
+		],
+		"outbounds": [{"type": "direct", "tag": "direct"}],
+		"route": {"rules": [], "final": "direct"}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeSingboxRunner{}
+	userMgr := core.NewUserManager(0)
+	eng, err := NewEngineWithRunner(core.AttachOptions{
+		ConfigPath:  cfgPath,
+		EgressProxy: testPassthroughEgress(),
+		InboundFlows: map[string]core.FlowOverride{
+			"vless-override": {Flow: "", Set: true},
+		},
+	}, core.NewTrafficHook(userMgr), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	u := panelapi.User{ID: 1, UUID: "11111111-2222-3333-4444-555555555555"}
+	if err := userMgr.ApplyEngineByInbound(eng, map[string][]panelapi.User{
+		"vless-ws-reality": {u},
+		"vless-override":   {u},
+	}); err != nil {
+		t.Fatalf("ApplyEngineByInbound: %v", err)
+	}
+	inbs := runner.lastChecked["inbounds"].([]any)
+	for _, item := range inbs {
+		inb := item.(map[string]any)
+		u0 := inb["users"].([]any)[0].(map[string]any)
+		if flow, ok := u0["flow"]; ok && flow != "" {
+			t.Fatalf("inbound %v unexpectedly set flow=%v", inb["tag"], flow)
+		}
+	}
+}

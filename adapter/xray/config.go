@@ -27,14 +27,28 @@ const (
 // inboundMeta captures protocol metadata discovered from `xray api lsi` and/or
 // an optional `-config` JSON file so `xray api adu` payloads match the live inbound.
 type inboundMeta struct {
-	Tag        string
-	Protocol   string // "vless", "vmess", "trojan", "shadowsocks", "shadowsocks2022"
-	Port       int
-	Flow       string
-	Decryption string
-	Method     string
-	ServerKey  string
-	IsReality  bool
+	Tag          string
+	Protocol     string // "vless", "vmess", "trojan", "shadowsocks", "shadowsocks2022"
+	Port         int
+	Flow         string
+	FlowExplicit bool
+	Decryption   string
+	Method       string
+	ServerKey    string
+	Network      string // e.g. "tcp", "raw", "ws", "websocket", "grpc", "xhttp", "splithttp", "httpupgrade"
+	IsReality    bool
+}
+
+// isVisionCapableNetwork reports whether an Xray transport network supports
+// XTLS Vision (xtls-rprx-vision). Only raw TCP ("", "tcp", "raw") supports it;
+// framed transports such as ws, grpc, xhttp, splithttp, httpupgrade, and mkcp do not.
+func isVisionCapableNetwork(network string) bool {
+	switch strings.ToLower(strings.TrimSpace(network)) {
+	case "", "tcp", "raw":
+		return true
+	default:
+		return false
+	}
 }
 
 // MarshalConfigIR renders a core-agnostic ConfigIR into an official Xray JSON
@@ -300,6 +314,7 @@ func parseConfigFileMeta(raw []byte) (configFileMeta, error) {
 				} `json:"clients"`
 			} `json:"settings"`
 			StreamSettings struct {
+				Network  string `json:"network"`
 				Security string `json:"security"`
 			} `json:"streamSettings"`
 		} `json:"inbounds"`
@@ -317,8 +332,9 @@ func parseConfigFileMeta(raw []byte) (configFileMeta, error) {
 	for _, in := range root.Inbounds {
 		proto := strings.ToLower(strings.TrimSpace(in.Protocol))
 		port := parsePortRaw(in.Port)
-		if proto == "dokodemo-door" || (apiTag != "" && in.Tag == apiTag) {
-			if meta.APIAddr == "" && port > 0 {
+		isAPIInbound := (apiTag != "" && in.Tag == apiTag) || (apiTag == "" && strings.EqualFold(in.Tag, "api"))
+		if proto == "dokodemo-door" || isAPIInbound {
+			if isAPIInbound && meta.APIAddr == "" && port > 0 {
 				listen := strings.TrimSpace(in.Listen)
 				if listen == "" {
 					listen = "127.0.0.1"
@@ -343,6 +359,7 @@ func parseConfigFileMeta(raw []byte) (configFileMeta, error) {
 				}
 			}
 		}
+		flowExplicit := flow != ""
 		method := strings.TrimSpace(in.Settings.Method)
 		if method == "" {
 			for _, c := range in.Settings.Clients {
@@ -352,20 +369,23 @@ func parseConfigFileMeta(raw []byte) (configFileMeta, error) {
 				}
 			}
 		}
+		network := strings.TrimSpace(in.StreamSettings.Network)
 		isReality := strings.EqualFold(strings.TrimSpace(in.StreamSettings.Security), "reality")
 		decryption := strings.TrimSpace(in.Settings.Decryption)
-		if normProto == "vless" && flow == "" && isReality && (decryption == "" || decryption == "none") {
+		if normProto == "vless" && flow == "" && isReality && isVisionCapableNetwork(network) {
 			flow = "xtls-rprx-vision"
 		}
 		meta.Inbounds[in.Tag] = inboundMeta{
-			Tag:        in.Tag,
-			Protocol:   normProto,
-			Port:       port,
-			Flow:       flow,
-			Decryption: decryption,
-			Method:     method,
-			ServerKey:  strings.TrimSpace(in.Settings.Password),
-			IsReality:  isReality,
+			Tag:          in.Tag,
+			Protocol:     normProto,
+			Port:         port,
+			Flow:         flow,
+			FlowExplicit: flowExplicit,
+			Decryption:   decryption,
+			Method:       method,
+			ServerKey:    strings.TrimSpace(in.Settings.Password),
+			Network:      network,
+			IsReality:    isReality,
 		}
 	}
 	return meta, nil
@@ -456,6 +476,7 @@ func parseListInboundsJSON(raw []byte) ([]inboundMeta, error) {
 			} `json:"clients"`
 			Users []struct {
 				Account struct {
+					Flow       string `json:"flow"`
 					CipherType string `json:"cipherType"`
 				} `json:"account"`
 			} `json:"users"`
@@ -470,12 +491,16 @@ func parseListInboundsJSON(raw []byte) ([]inboundMeta, error) {
 		}
 
 		var port int
+		var network string
 		var isReality bool
 		if len(rsRaw) > 0 {
 			var rs struct {
 				PortList       json.RawMessage `json:"portList"`
 				PortRange      json.RawMessage `json:"port_range"`
 				StreamSettings struct {
+					ProtocolName     string `json:"protocolName"`
+					TransportName    string `json:"transportName"`
+					Network          string `json:"network"`
 					SecurityType     string `json:"securityType"`
 					SecuritySettings []struct {
 						TypedMessage string `json:"_TypedMessage_"`
@@ -487,6 +512,7 @@ func parseListInboundsJSON(raw []byte) ([]inboundMeta, error) {
 			if port == 0 {
 				port = parsePortRaw(rs.PortRange)
 			}
+			network = firstNonEmpty(rs.StreamSettings.ProtocolName, rs.StreamSettings.TransportName, rs.StreamSettings.Network)
 			if strings.Contains(strings.ToLower(rs.StreamSettings.SecurityType), "reality") {
 				isReality = true
 			}
@@ -504,15 +530,26 @@ func parseListInboundsJSON(raw []byte) ([]inboundMeta, error) {
 			Decryption: strings.TrimSpace(ps.Decryption),
 			Method:     strings.TrimSpace(ps.Method),
 			ServerKey:  strings.TrimSpace(ps.Key),
+			Network:    network,
 			IsReality:  isReality,
 		}
 		for _, c := range ps.Clients {
 			if strings.TrimSpace(c.Account.Flow) != "" {
 				meta.Flow = strings.TrimSpace(c.Account.Flow)
+				meta.FlowExplicit = true
 				break
 			}
 		}
-		if proto == "vless" && meta.Flow == "" && meta.IsReality && (meta.Decryption == "" || meta.Decryption == "none") {
+		if meta.Flow == "" {
+			for _, u := range ps.Users {
+				if strings.TrimSpace(u.Account.Flow) != "" {
+					meta.Flow = strings.TrimSpace(u.Account.Flow)
+					meta.FlowExplicit = true
+					break
+				}
+			}
+		}
+		if proto == "vless" && meta.Flow == "" && meta.IsReality && isVisionCapableNetwork(meta.Network) {
 			meta.Flow = "xtls-rprx-vision"
 		}
 		if proto == "shadowsocks" && meta.Method == "" {
@@ -563,11 +600,17 @@ func xrayCipherEnumToName(v string) string {
 	}
 }
 
-// parseInboundUsersJSON parses the JSON output of `xray api inbounduser -tag=...`.
-func parseInboundUsersJSON(raw []byte) (map[string]struct{}, error) {
+type liveInboundUser struct {
+	Flow       string
+	HasAccount bool
+}
+
+// parseInboundUsersJSON parses the JSON output of `xray api inbounduser -tag=...`
+// and returns a map of live email -> liveInboundUser (including account.flow when present).
+func parseInboundUsersJSON(raw []byte) (map[string]liveInboundUser, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) {
-		return map[string]struct{}{}, nil
+		return map[string]liveInboundUser{}, nil
 	}
 	objBytes, err := extractJSONObject(trimmed)
 	if err != nil {
@@ -575,17 +618,30 @@ func parseInboundUsersJSON(raw []byte) (map[string]struct{}, error) {
 	}
 	var resp struct {
 		Users []struct {
-			Email string `json:"email"`
+			Email   string          `json:"email"`
+			Account json.RawMessage `json:"account"`
 		} `json:"users"`
 	}
 	if err := json.Unmarshal(objBytes, &resp); err != nil {
 		return nil, fmt.Errorf("parse xray inbounduser json: %w", err)
 	}
-	out := make(map[string]struct{}, len(resp.Users))
+	out := make(map[string]liveInboundUser, len(resp.Users))
 	for _, u := range resp.Users {
-		if u.Email != "" {
-			out[u.Email] = struct{}{}
+		if u.Email == "" {
+			continue
 		}
+		var info liveInboundUser
+		accRaw := bytes.TrimSpace(u.Account)
+		if len(accRaw) > 0 && !bytes.Equal(accRaw, []byte("null")) {
+			info.HasAccount = true
+			var acc struct {
+				Flow string `json:"flow"`
+			}
+			if err := json.Unmarshal(accRaw, &acc); err == nil {
+				info.Flow = strings.TrimSpace(acc.Flow)
+			}
+		}
+		out[u.Email] = info
 	}
 	return out, nil
 }

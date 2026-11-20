@@ -145,6 +145,15 @@ func InboundIRFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions
 	}
 }
 
+func isRawTCPNetwork(network string) bool {
+	switch strings.ToLower(strings.TrimSpace(network)) {
+	case "", "tcp", "raw":
+		return true
+	default:
+		return false
+	}
+}
+
 func vlessInboundIR(cfg panelapi.NodeConfig) (InboundIR, error) {
 	if cfg.ServerPort <= 0 {
 		return InboundIR{}, fmt.Errorf("vless server_port is missing")
@@ -157,8 +166,8 @@ func vlessInboundIR(cfg panelapi.NodeConfig) (InboundIR, error) {
 	if err != nil {
 		return InboundIR{}, err
 	}
-	flow := cfg.Flow
-	if flow == "" && decryption == "none" {
+	flow := strings.TrimSpace(cfg.Flow)
+	if flow == "" && !cfg.FlowDefined && isRawTCPNetwork(cfg.Network) {
 		flow = "xtls-rprx-vision"
 	}
 
