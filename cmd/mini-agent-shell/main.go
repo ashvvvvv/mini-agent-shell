@@ -321,6 +321,7 @@ func main() {
 	panelHY2NodeType := flag.String("panel-hy2-node-type", "hysteria", "Panel API secondary HY2 node type")
 	panelEvery := flag.Duration("panel-every", time.Minute, "Panel API sync interval")
 	topologyPath := flag.String("topology", "", "topology json path; enables multi-node mode")
+	topologyAttach := flag.Bool("topology-attach", false, "topology mode: attach to an existing external core config/API without regenerating -config")
 	topologyCert := flag.String("cert", "", "topology mode: TLS certificate path")
 	topologyKey := flag.String("key", "", "topology mode: TLS private key path")
 	nodeRateMbps := flag.Int("node-rate-mbps", 0, "shared node rate limit in Mbps enforced via local SOCKS5 egress proxy; 0 disables")
@@ -388,21 +389,25 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		if err := core.ValidateTopologyCapabilities(loaded, caps); err != nil {
-			log.Fatal(err)
-		}
 		topology = loaded
 		topologyNodes = loaded.Nodes
 		if *panelURL == "" || *panelToken == "" {
 			log.Fatal("-topology requires -panel-url and -panel-token")
 		}
-		if configPath == "" {
-			configPath = "config.generated.json"
+		if *topologyAttach {
+			log.Printf("topology attach mode (%s): %d node(s), preserving existing external core config", driver.Name(), len(topologyNodes))
+		} else {
+			if err := core.ValidateTopologyCapabilities(loaded, caps); err != nil {
+				log.Fatal(err)
+			}
+			if configPath == "" {
+				configPath = "config.generated.json"
+			}
+			if err := core.GenerateTopologyConfig(ctx, driver, *panelURL, *panelToken, topology, configPath, *topologyCert, *topologyKey); err != nil {
+				log.Fatal(err)
+			}
+			log.Printf("topology mode (%s): %d node(s), config generated at %s", driver.Name(), len(topologyNodes), configPath)
 		}
-		if err := core.GenerateTopologyConfig(ctx, driver, *panelURL, *panelToken, topology, configPath, *topologyCert, *topologyKey); err != nil {
-			log.Fatal(err)
-		}
-		log.Printf("topology mode (%s): %d node(s), config generated at %s", driver.Name(), len(topologyNodes), configPath)
 	}
 
 	userManager := core.NewUserManagerWithOptions(*nodeRateMbps, caps.UserRateLimit)

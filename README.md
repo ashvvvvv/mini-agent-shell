@@ -452,6 +452,7 @@ curl --unix-socket /tmp/mini-agent-shell.sock http://localhost/health
 | `-panel-node-id` / `-panel-node-type` | `""` / 跟随适配器 | 面板节点 ID 与节点类型（`mita` 默认 `mieru`） |
 | `-panel-every` | `1m` | 面板用户同步与增量流量上报间隔 |
 | `-topology` | `""` | 多节点拓扑 JSON 路径 |
+| `-topology-attach` | `false` | 多节点 Attach 模式：仅用 `-topology` 映射多节点与现网入站 Tag，不覆盖宿主机已有配置文件（适合套 CF 的 WS/gRPC/XHTTP 多节点接管） |
 | `-node-rate-mbps` | `0` | 节点级双向共享限速（Mbps，通过本地 SOCKS5 出口中枢生效；`0` 禁用） |
 | `-procs` | `1` | Go 并发线程上限 `GOMAXPROCS`（`0` 使用全部 CPU 核，可被环境变量 `GOMAXPROCS` 覆盖） |
 | `-mem-limit-mb` | `32` | Go 运行时软内存上限（`GOMEMLIMIT`，MiB） |
