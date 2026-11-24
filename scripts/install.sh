@@ -342,11 +342,19 @@ EOF
     if [ "${#rw_paths[@]}" -gt 0 ]; then
       printf 'ReadWritePaths=%s\n' "${rw_paths[*]}"
     fi
-    cat <<'EOF'
+    if [ -n "$part_of_line" ]; then
+      cat <<EOF
+
+[Install]
+WantedBy=multi-user.target ${after_unit}
+EOF
+    else
+      cat <<'EOF'
 
 [Install]
 WantedBy=multi-user.target
 EOF
+    fi
   } > "${unit_file}.tmp"
   chmod 0644 "${unit_file}.tmp"
   mv -f "${unit_file}.tmp" "$unit_file"

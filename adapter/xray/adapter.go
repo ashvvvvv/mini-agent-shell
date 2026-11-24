@@ -17,7 +17,10 @@ import (
 	"mini-agent-shell/panelapi"
 )
 
-const cliArgBatchSize = 100
+const (
+	cliArgBatchSize              = 100
+	defaultFullReconcileInterval = 5 * time.Minute
+)
 
 func init() {
 	core.RegisterDriver(NewDriver(), "xray-core", "vless")
@@ -77,23 +80,29 @@ func (d Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core
 // including zero-patch native per-user SOCKS5 outbounds & routing rules when
 // UserPassthrough is enabled.
 type Engine struct {
-	opts               core.AttachOptions
-	bin                string
-	apiAddr            string
-	hook               *core.TrafficHook
-	runner             Runner
-	tracker            *MetricsTracker
-	startRetryTimeout  time.Duration
-	startRetryInterval time.Duration
+	opts                  core.AttachOptions
+	bin                   string
+	apiAddr               string
+	hook                  *core.TrafficHook
+	runner                Runner
+	tracker               *MetricsTracker
+	startRetryTimeout     time.Duration
+	startRetryInterval    time.Duration
+	fullReconcileInterval time.Duration
+	nowFn                 func() time.Time
 
-	mu           sync.Mutex
-	inbounds     map[string]inboundMeta
-	inboundOrder []string
-	liveUsers    map[string]map[string]liveInboundUser // tag -> live users snapshot before reconciliation
-	synced       map[string]bool                       // tag -> whether full reconciliation completed
-	egressUsers  map[string]struct{}                   // emails with dynamically injected per-user outbound+rule
-	dollarUser   bool                                  // optional O(1) "$USER" mode for patched xray (XRAY_EGRESS_DOLLAR_USER=1)
-	managedCmd   *exec.Cmd
+	mu                  sync.Mutex
+	inbounds            map[string]inboundMeta
+	inboundOrder        []string
+	liveUsers           map[string]map[string]liveInboundUser // tag -> live users snapshot before reconciliation
+	synced              map[string]bool                       // tag -> whether full reconciliation completed
+	dirtyInbounds       map[string]bool                       // tag -> prior user RPC failed; force live re-fetch next tick
+	lastFullReconcileAt map[string]time.Time                  // tag -> last completed full inbound user reconciliation
+	egressUsers         map[string]struct{}                   // emails with dynamically injected per-user outbound+rule
+	egressDirty         bool                                  // prior egress RPC failed; force live lsrules/lso reconcile next tick
+	lastEgressCheckAt   time.Time                             // last completed live egress verification/reconciliation
+	dollarUser          bool                                  // optional O(1) "$USER" mode for patched xray (XRAY_EGRESS_DOLLAR_USER=1)
+	managedCmd          *exec.Cmd
 }
 
 var _ core.Engine = (*Engine)(nil)
@@ -112,19 +121,23 @@ func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner
 	}
 	apiAddr := strings.TrimSpace(opts.APIAddr)
 	return &Engine{
-		opts:               opts,
-		bin:                bin,
-		apiAddr:            apiAddr,
-		hook:               hook,
-		runner:             runner,
-		tracker:            NewMetricsTracker(),
-		startRetryTimeout:  startRetryTimeout,
-		startRetryInterval: 250 * time.Millisecond,
-		inbounds:           make(map[string]inboundMeta),
-		liveUsers:          make(map[string]map[string]liveInboundUser),
-		synced:             make(map[string]bool),
-		egressUsers:        make(map[string]struct{}),
-		dollarUser:         strings.TrimSpace(os.Getenv("XRAY_EGRESS_DOLLAR_USER")) == "1",
+		opts:                  opts,
+		bin:                   bin,
+		apiAddr:               apiAddr,
+		hook:                  hook,
+		runner:                runner,
+		tracker:               NewMetricsTracker(),
+		startRetryTimeout:     startRetryTimeout,
+		startRetryInterval:    250 * time.Millisecond,
+		fullReconcileInterval: defaultFullReconcileInterval,
+		nowFn:                 time.Now,
+		inbounds:              make(map[string]inboundMeta),
+		liveUsers:             make(map[string]map[string]liveInboundUser),
+		synced:                make(map[string]bool),
+		dirtyInbounds:         make(map[string]bool),
+		lastFullReconcileAt:   make(map[string]time.Time),
+		egressUsers:           make(map[string]struct{}),
+		dollarUser:            strings.TrimSpace(os.Getenv("XRAY_EGRESS_DOLLAR_USER")) == "1",
 	}, nil
 }
 
@@ -281,6 +294,8 @@ func (e *Engine) Start() error {
 				return fmt.Errorf("inject xray egress proxy: %w", err)
 			}
 		}
+		e.egressDirty = false
+		e.lastEgressCheckAt = e.now()
 	}
 
 	// 5. Seed baseline user stats on attach so pre-attach historical bytes in
@@ -330,15 +345,38 @@ func (e *Engine) InboundTags() []string {
 	return out
 }
 
+type inboundSyncPlan struct {
+	tag                string
+	meta               inboundMeta
+	wasFullSync        bool
+	desiredByEmail     map[string]panelapi.User
+	desiredOrder       []string
+	toRemoveEmails     []string
+	toAddUsers         []panelapi.User
+	egressRemoveEmails []string
+	egressAddUsers     []panelapi.User
+}
+
 func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	ctx := context.Background()
+	now := e.now()
 	perUserEgress := e.isNativePerUserEgress()
-	egressReconciled := false
+	anyInboundDrifted := false
 	metricsReconciled := false
 
+	plans := make([]inboundSyncPlan, 0, len(e.inboundOrder))
+	desiredUsersByTag := make(map[string]map[string]panelapi.User, len(e.inboundOrder))
+	desiredOrderByTag := make(map[string][]string, len(e.inboundOrder))
+
+	// Stage 1: Probe live Xray state and compute per-inbound sync plans.
+	// - Fast path (every tick): lightweight `inboundusercount` check (including
+	//   when expectedLiveCount == 0 so stray users on empty panels are caught).
+	// - Full reconciliation fallback: triggered on initial sync, count drift,
+	//   prior RPC failure (`dirtyInbounds`), or periodic `fullReconcileInterval`
+	//   (catches same-count set drift such as {A,B} vs {A,C} and flow drift).
 	for _, tag := range e.inboundOrder {
 		meta := e.inbounds[tag]
 		next := usersByInbound[tag]
@@ -347,43 +385,58 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 			old = map[int]panelapi.User{}
 		}
 
-		// Detect external Xray restarts or live user-table drift before taking
-		// the incremental fast path. Comparing against the unique count in `old`
-		// ensures normal panel user additions/removals still use incremental
-		// diffs while an Xray restart (live=0 != expected>0) or partial drift
-		// triggers full state reconciliation (inbound users, dynamic egress
-		// outbounds/rules, and safe metrics baseline reconciliation).
+		desiredByEmail := make(map[string]panelapi.User, len(next))
+		desiredOrder := make([]string, 0, len(next))
+		for _, u := range next {
+			em := e.userEmailLocked(tag, u)
+			if em == "" {
+				continue
+			}
+			if _, dup := desiredByEmail[em]; dup {
+				continue
+			}
+			desiredByEmail[em] = u
+			desiredOrder = append(desiredOrder, em)
+		}
+		desiredUsersByTag[tag] = desiredByEmail
+		desiredOrderByTag[tag] = desiredOrder
+
+		expectedLiveCount := e.countUniqueEmailsMapLocked(tag, old)
+
 		if e.synced[tag] {
-			expectedLiveCount := e.countUniqueEmailsMapLocked(tag, old)
-			if expectedLiveCount > 0 {
-				liveCount, fallbackLive, err := e.queryLiveInboundUserCountLocked(ctx, tag)
+			forceFull := e.dirtyInbounds[tag] ||
+				(e.fullReconcileInterval > 0 && now.Sub(e.lastFullReconcileAt[tag]) >= e.fullReconcileInterval)
+
+			var fallbackLive map[string]liveInboundUser
+			liveCount := -1
+
+			if !forceFull {
+				var err error
+				liveCount, fallbackLive, err = e.queryLiveInboundUserCountLocked(ctx, tag)
 				if err != nil {
 					return fmt.Errorf("xray probe live user count for %q: %w", tag, err)
 				}
 				if liveCount != expectedLiveCount {
 					log.Printf("xray inbound %q: live user count drift detected (live=%d, expected=%d); reconciling state", tag, liveCount, expectedLiveCount)
-					if fallbackLive != nil {
-						e.liveUsers[tag] = fallbackLive
-					} else {
-						live, err := e.fetchLiveUsersLocked(ctx, tag)
-						if err != nil {
-							return fmt.Errorf("xray fetch live users for %q during reconcile: %w", tag, err)
-						}
-						e.liveUsers[tag] = live
+					forceFull = true
+					anyInboundDrifted = true
+				}
+			}
+
+			if forceFull {
+				if fallbackLive != nil {
+					e.liveUsers[tag] = fallbackLive
+				} else {
+					live, err := e.fetchLiveUsersLocked(ctx, tag)
+					if err != nil {
+						return fmt.Errorf("xray fetch live users for %q during reconcile: %w", tag, err)
 					}
-					if e.opts.EgressProxy != nil && !egressReconciled {
-						if perUserEgress {
-							if err := e.reconcilePerUserEgressCacheLocked(ctx); err != nil {
-								return fmt.Errorf("xray reconcile per-user egress for %q: %w", tag, err)
-							}
-						} else {
-							if err := e.ensureSharedEgressLocked(ctx); err != nil {
-								return fmt.Errorf("xray reconcile shared egress for %q: %w", tag, err)
-							}
-						}
-						egressReconciled = true
-					}
-					if !e.egressAccountsTraffic() && liveCount == 0 && !metricsReconciled {
+					e.liveUsers[tag] = live
+					liveCount = len(live)
+				}
+				if liveCount == 0 && expectedLiveCount > 0 {
+					anyInboundDrifted = true
+					if !e.egressAccountsTraffic() && !metricsReconciled {
 						if rawStats, err := e.runAPI(ctx, "statsquery", "-pattern", "user>>>"); err == nil {
 							if currentStats, parseErr := ParseStatsJSON(rawStats); parseErr == nil {
 								e.tracker.ResetOnRestart(currentStats)
@@ -391,41 +444,24 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 							}
 						}
 					}
-					e.synced[tag] = false
 				}
-			} else if e.opts.EgressProxy != nil && !perUserEgress && !egressReconciled && e.countUniqueEmailsSliceLocked(tag, next) > 0 {
-				if err := e.ensureSharedEgressLocked(ctx); err != nil {
-					return fmt.Errorf("xray ensure shared egress for %q: %w", tag, err)
-				}
-				egressReconciled = true
+				e.synced[tag] = false
 			}
 		}
 
-		var toRemoveEmails []string
-		var toAddUsers []panelapi.User
-		var egressAddUsers []panelapi.User
-		var egressRemoveEmails []string
+		plan := inboundSyncPlan{
+			tag:            tag,
+			meta:           meta,
+			desiredByEmail: desiredByEmail,
+			desiredOrder:   desiredOrder,
+		}
 
 		if !e.synced[tag] {
-			// Full reconciliation against live xray inbound users.
-			desiredByEmail := make(map[string]panelapi.User, len(next))
-			desiredOrder := make([]string, 0, len(next))
-			for _, u := range next {
-				em := e.userEmailLocked(tag, u)
-				if em == "" {
-					continue
-				}
-				if _, dup := desiredByEmail[em]; dup {
-					continue
-				}
-				desiredByEmail[em] = u
-				desiredOrder = append(desiredOrder, em)
-			}
-
+			plan.wasFullSync = true
 			live := e.liveUsers[tag]
 			for existingEmail := range live {
 				if _, keep := desiredByEmail[existingEmail]; !keep {
-					toRemoveEmails = append(toRemoveEmails, existingEmail)
+					plan.toRemoveEmails = append(plan.toRemoveEmails, existingEmail)
 				}
 			}
 			if perUserEgress {
@@ -434,10 +470,10 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 						continue
 					}
 					if _, keep := desiredByEmail[em]; !keep {
-						egressRemoveEmails = append(egressRemoveEmails, em)
+						plan.egressRemoveEmails = append(plan.egressRemoveEmails, em)
 					}
 				}
-				sort.Strings(egressRemoveEmails)
+				sort.Strings(plan.egressRemoveEmails)
 			}
 
 			flowMismatchCount := 0
@@ -445,73 +481,119 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 				u := desiredByEmail[em]
 				existing, exists := live[em]
 				if !exists {
-					toAddUsers = append(toAddUsers, u)
+					plan.toAddUsers = append(plan.toAddUsers, u)
 				} else if meta.Protocol == "vless" && existing.HasAccount && existing.Flow != meta.Flow {
 					// Reconcile existing live VLESS user whose active flow differs from
 					// the desired inbound flow (e.g. healing a prior flow="" sync).
-					toRemoveEmails = append(toRemoveEmails, em)
-					toAddUsers = append(toAddUsers, u)
+					plan.toRemoveEmails = append(plan.toRemoveEmails, em)
+					plan.toAddUsers = append(plan.toAddUsers, u)
 					flowMismatchCount++
 				}
 				if perUserEgress {
 					if _, hasRule := e.egressUsers[em]; !hasRule {
-						egressAddUsers = append(egressAddUsers, u)
+						plan.egressAddUsers = append(plan.egressAddUsers, u)
 					}
 				}
 			}
-			sort.Strings(toRemoveEmails)
+			sort.Strings(plan.toRemoveEmails)
 			if flowMismatchCount > 0 {
 				log.Printf("xray inbound %q: reconciling %d existing user(s) to flow=%q", tag, flowMismatchCount, meta.Flow)
 			}
 		} else {
 			removed, added := core.UserChanges(old, next)
-			if len(removed) == 0 && len(added) == 0 {
-				continue
-			}
 			for _, u := range removed {
 				if em := e.userEmailLocked(tag, u); em != "" {
-					toRemoveEmails = append(toRemoveEmails, em)
+					plan.toRemoveEmails = append(plan.toRemoveEmails, em)
 					if perUserEgress {
-						egressRemoveEmails = append(egressRemoveEmails, em)
+						plan.egressRemoveEmails = append(plan.egressRemoveEmails, em)
 					}
 				}
 			}
-			toAddUsers = added
+			plan.toAddUsers = added
 			if perUserEgress {
-				egressAddUsers = added
+				plan.egressAddUsers = added
 			}
 		}
 
-		// 1. Remove revoked users first (rmu -> rmrules -> rmo) so no new
-		//    sessions are accepted and routing/outbound tables stay clean.
-		if len(toRemoveEmails) > 0 {
-			if err := e.removeInboundUsersLocked(ctx, tag, toRemoveEmails); err != nil {
-				return fmt.Errorf("xray remove users from %q: %w", tag, err)
-			}
-		}
-		if len(egressRemoveEmails) > 0 {
-			if err := e.removePerUserEgressLocked(ctx, egressRemoveEmails); err != nil {
-				return fmt.Errorf("xray remove per-user egress for %q: %w", tag, err)
-			}
-		}
+		plans = append(plans, plan)
+	}
 
-		// 2. For native per-user passthrough, add outbounds + routing rules
-		//    BEFORE adding inbound users (ado -> adrules -> adu) so new users
-		//    never slip past the shell egress hub.
-		if len(egressAddUsers) > 0 {
-			if err := e.addPerUserEgressLocked(ctx, tag, egressAddUsers); err != nil {
-				return fmt.Errorf("xray add per-user egress for %q: %w", tag, err)
+	// Decide whether independent full egress reconciliation should run across
+	// ALL managed inbounds this tick (decoupled from per-inbound user counts).
+	needFullEgressSync := false
+	if e.opts.EgressProxy != nil {
+		if e.egressDirty || anyInboundDrifted ||
+			(e.fullReconcileInterval > 0 && (e.lastEgressCheckAt.IsZero() || now.Sub(e.lastEgressCheckAt) >= e.fullReconcileInterval)) {
+			needFullEgressSync = true
+		}
+	}
+
+	// Stage 2: Remove revoked/mismatched inbound users FIRST (rmu) so no active
+	// sessions route into about-to-be-removed egress outbounds.
+	for i := range plans {
+		p := &plans[i]
+		if len(p.toRemoveEmails) > 0 {
+			e.dirtyInbounds[p.tag] = true
+			if err := e.removeInboundUsersLocked(ctx, p.tag, p.toRemoveEmails); err != nil {
+				return fmt.Errorf("xray remove users from %q: %w", p.tag, err)
 			}
 		}
+	}
 
-		if len(toAddUsers) > 0 {
-			if err := e.addInboundUsersLocked(ctx, meta, toAddUsers); err != nil {
-				return fmt.Errorf("xray add users to %q: %w", tag, err)
+	// Stage 3: Reconcile or incrementally apply dynamic egress rules & outbounds
+	// BEFORE adding inbound users (ado -> adrules -> adu) so newly accepted users
+	// never bypass the local SOCKS5 hub.
+	if e.opts.EgressProxy != nil {
+		if needFullEgressSync {
+			if perUserEgress {
+				if err := e.reconcileAllPerUserEgressLocked(ctx, desiredUsersByTag, desiredOrderByTag); err != nil {
+					e.egressDirty = true
+					return fmt.Errorf("xray reconcile per-user egress: %w", err)
+				}
+			} else {
+				if err := e.ensureSharedEgressLocked(ctx); err != nil {
+					e.egressDirty = true
+					return fmt.Errorf("xray reconcile shared egress: %w", err)
+				}
+			}
+			e.egressDirty = false
+			e.lastEgressCheckAt = now
+		} else if perUserEgress {
+			for i := range plans {
+				p := &plans[i]
+				if len(p.egressRemoveEmails) > 0 {
+					e.egressDirty = true
+					if err := e.removePerUserEgressLocked(ctx, p.egressRemoveEmails); err != nil {
+						return fmt.Errorf("xray remove per-user egress for %q: %w", p.tag, err)
+					}
+					e.egressDirty = false
+				}
+				if len(p.egressAddUsers) > 0 {
+					e.egressDirty = true
+					if err := e.addPerUserEgressLocked(ctx, p.tag, p.egressAddUsers); err != nil {
+						return fmt.Errorf("xray add per-user egress for %q: %w", p.tag, err)
+					}
+					e.egressDirty = false
+				}
 			}
 		}
+	}
 
-		e.synced[tag] = true
-		delete(e.liveUsers, tag)
+	// Stage 4: Add new/recovered inbound users (adu) and mark state clean.
+	for i := range plans {
+		p := &plans[i]
+		if len(p.toAddUsers) > 0 {
+			e.dirtyInbounds[p.tag] = true
+			if err := e.addInboundUsersLocked(ctx, p.meta, p.toAddUsers); err != nil {
+				return fmt.Errorf("xray add users to %q: %w", p.tag, err)
+			}
+		}
+		delete(e.dirtyInbounds, p.tag)
+		e.synced[p.tag] = true
+		delete(e.liveUsers, p.tag)
+		if p.wasFullSync {
+			e.lastFullReconcileAt[p.tag] = now
+		}
 	}
 	return nil
 }
@@ -549,6 +631,13 @@ func (e *Engine) isNativePerUserEgress() bool {
 	return e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough && !e.dollarUser
 }
 
+func (e *Engine) now() time.Time {
+	if e.nowFn != nil {
+		return e.nowFn()
+	}
+	return time.Now()
+}
+
 func (e *Engine) sharedEgressAuthUser() string {
 	if e.opts.EgressProxy == nil {
 		return ""
@@ -580,19 +669,6 @@ func (e *Engine) waitForAPIReadyLocked(ctx context.Context, timeout time.Duratio
 }
 
 func (e *Engine) countUniqueEmailsMapLocked(tag string, users map[int]panelapi.User) int {
-	if len(users) == 0 {
-		return 0
-	}
-	seen := make(map[string]struct{}, len(users))
-	for _, u := range users {
-		if em := e.userEmailLocked(tag, u); em != "" {
-			seen[em] = struct{}{}
-		}
-	}
-	return len(seen)
-}
-
-func (e *Engine) countUniqueEmailsSliceLocked(tag string, users []panelapi.User) int {
 	if len(users) == 0 {
 		return 0
 	}
@@ -641,10 +717,17 @@ func (e *Engine) fetchLiveUsersLocked(ctx context.Context, tag string) (map[stri
 	return parseInboundUsersJSON(rawUsers)
 }
 
-// reconcilePerUserEgressCacheLocked cross-checks our in-memory `egressUsers`
-// cache against live Xray routing rules and outbounds, purging stale entries
-// and any half-present orphans so full reconciliation cleanly re-injects them.
-func (e *Engine) reconcilePerUserEgressCacheLocked(ctx context.Context) error {
+// reconcileAllPerUserEgressLocked performs ground-truth reconciliation of all
+// managed per-user SOCKS5 outbounds & routing rules across EVERY inbound,
+// independent of inbound user counts. It removes any stale or half-present
+// orphan `mini-agent-shell-*` rules/outbounds (including leftovers from a prior
+// partial `ado`/`adrules` failure), then adds any missing pairs in `ado -> adrules`
+// order and rebuilds `e.egressUsers` only once all RPCs succeed.
+func (e *Engine) reconcileAllPerUserEgressLocked(
+	ctx context.Context,
+	desiredUsersByTag map[string]map[string]panelapi.User,
+	desiredOrderByTag map[string][]string,
+) error {
 	rawRules, err := e.runAPI(ctx, "lsrules")
 	if err != nil {
 		return fmt.Errorf("lsrules: %w", err)
@@ -671,39 +754,119 @@ func (e *Engine) reconcilePerUserEgressCacheLocked(ctx context.Context) error {
 		liveOuts[ot] = true
 	}
 
-	var orphanRules []string
-	var orphanOuts []string
-	for em := range e.egressUsers {
-		rt := egressUserRuleTag(em)
-		ot := egressUserOutboundTag(em)
-		if liveRules[rt] && liveOuts[ot] {
+	type desiredEntry struct {
+		tag   string
+		email string
+		rTag  string
+		oTag  string
+	}
+	desired := make([]desiredEntry, 0)
+	completeRuleTags := make(map[string]bool)
+	completeOutTags := make(map[string]bool)
+	desiredEmailSet := make(map[string]struct{})
+
+	for _, tag := range e.inboundOrder {
+		byEmail := desiredUsersByTag[tag]
+		for _, em := range desiredOrderByTag[tag] {
+			if _, ok := byEmail[em]; !ok {
+				continue
+			}
+			rt := egressUserRuleTag(em)
+			ot := egressUserOutboundTag(em)
+			desired = append(desired, desiredEntry{tag: tag, email: em, rTag: rt, oTag: ot})
+			desiredEmailSet[em] = struct{}{}
+			if liveRules[rt] && liveOuts[ot] {
+				completeRuleTags[rt] = true
+				completeOutTags[ot] = true
+			}
+		}
+	}
+
+	// Any managed rule/outbound that is NOT part of a complete desired pair
+	// (either stale/revoked or a half-present orphan from a partial failure)
+	// must be removed before re-adding missing pairs.
+	var removeRules []string
+	for _, rt := range ruleTags {
+		if !completeRuleTags[rt] {
+			removeRules = append(removeRules, rt)
+		}
+	}
+	var removeOuts []string
+	for _, ot := range outTags {
+		if !completeOutTags[ot] {
+			removeOuts = append(removeOuts, ot)
+		}
+	}
+	sort.Strings(removeRules)
+	sort.Strings(removeOuts)
+	if len(removeRules) > 0 {
+		if err := e.removeBatchedLocked(ctx, "rmrules", removeRules); err != nil {
+			return fmt.Errorf("cleanup stale/orphan egress rules: %w", err)
+		}
+	}
+	if len(removeOuts) > 0 {
+		if err := e.removeBatchedLocked(ctx, "rmo", removeOuts); err != nil {
+			return fmt.Errorf("cleanup stale/orphan egress outbounds: %w", err)
+		}
+	}
+
+	// Build missing per-user outbound + rule specs across all inbounds.
+	ep := e.opts.EgressProxy
+	var outSpecs []socksOutboundSpec
+	var ruleSpecs []routeRuleSpec
+	for _, d := range desired {
+		if completeRuleTags[d.rTag] && completeOutTags[d.oTag] {
 			continue
 		}
-		if liveRules[rt] {
-			orphanRules = append(orphanRules, rt)
-		}
-		if liveOuts[ot] {
-			orphanOuts = append(orphanOuts, ot)
-		}
-		delete(e.egressUsers, em)
+		outSpecs = append(outSpecs, socksOutboundSpec{
+			Tag:      d.oTag,
+			Host:     ep.Host,
+			Port:     ep.Port,
+			Username: d.email,
+			Password: ep.Password,
+		})
+		ruleSpecs = append(ruleSpecs, routeRuleSpec{
+			RuleTag:     d.rTag,
+			InboundTags: []string{d.tag},
+			Users:       []string{d.email},
+			OutboundTag: d.oTag,
+		})
 	}
-	sort.Strings(orphanRules)
-	sort.Strings(orphanOuts)
-	if len(orphanRules) > 0 {
-		if err := e.removeBatchedLocked(ctx, "rmrules", orphanRules); err != nil {
-			return fmt.Errorf("cleanup orphan egress rules: %w", err)
+	if len(outSpecs) > 0 {
+		log.Printf("xray egress: reconciling %d missing per-user egress route(s) across %d inbound(s)", len(outSpecs), len(e.inboundOrder))
+		outPayload, err := buildAddOutboundsPayload(outSpecs)
+		if err != nil {
+			return err
+		}
+		outPath, err := writeTempJSON(outPayload)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(outPath)
+		if _, err := e.runAPI(ctx, "ado", outPath); err != nil {
+			return fmt.Errorf("ado reconciled per-user outbounds: %w", err)
+		}
+
+		rulePayload, err := buildAddRulesPayload(ruleSpecs)
+		if err != nil {
+			return err
+		}
+		rulePath, err := writeTempJSON(rulePayload)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(rulePath)
+		if _, err := e.runAPI(ctx, "adrules", "-append", rulePath); err != nil {
+			return fmt.Errorf("adrules reconciled per-user rules: %w", err)
 		}
 	}
-	if len(orphanOuts) > 0 {
-		if err := e.removeBatchedLocked(ctx, "rmo", orphanOuts); err != nil {
-			return fmt.Errorf("cleanup orphan egress outbounds: %w", err)
-		}
-	}
+
+	e.egressUsers = desiredEmailSet
 	return nil
 }
 
 // ensureSharedEgressLocked verifies that the shared SOCKS5 egress outbound and
-// routing rule still exist in live Xray (re-injecting them if Xray restarted).
+// routing rule still exist in live Xray (re-injecting them if missing or half-present).
 func (e *Engine) ensureSharedEgressLocked(ctx context.Context) error {
 	rawRules, err := e.runAPI(ctx, "lsrules")
 	if err != nil {
@@ -739,11 +902,16 @@ func (e *Engine) ensureSharedEgressLocked(ctx context.Context) error {
 	if hasRule && hasOut {
 		return nil
 	}
+	log.Printf("xray egress: shared egress missing (rule=%v outbound=%v); re-injecting", hasRule, hasOut)
 	if hasRule {
-		_ = e.removeBatchedLocked(ctx, "rmrules", []string{sharedEgressRuleTag})
+		if err := e.removeBatchedLocked(ctx, "rmrules", []string{sharedEgressRuleTag}); err != nil {
+			return fmt.Errorf("cleanup partial shared egress rule: %w", err)
+		}
 	}
 	if hasOut {
-		_ = e.removeBatchedLocked(ctx, "rmo", []string{sharedEgressOutTag})
+		if err := e.removeBatchedLocked(ctx, "rmo", []string{sharedEgressOutTag}); err != nil {
+			return fmt.Errorf("cleanup partial shared egress outbound: %w", err)
+		}
 	}
 	return e.injectSharedEgressLocked(ctx, e.sharedEgressAuthUser())
 }
@@ -918,13 +1086,14 @@ func (e *Engine) addPerUserEgressLocked(ctx context.Context, tag string, users [
 func (e *Engine) removePerUserEgressLocked(ctx context.Context, emails []string) error {
 	ruleTags := make([]string, 0, len(emails))
 	outTags := make([]string, 0, len(emails))
+	removed := make([]string, 0, len(emails))
 	for _, em := range emails {
 		if _, exists := e.egressUsers[em]; !exists {
 			continue
 		}
 		ruleTags = append(ruleTags, egressUserRuleTag(em))
 		outTags = append(outTags, egressUserOutboundTag(em))
-		delete(e.egressUsers, em)
+		removed = append(removed, em)
 	}
 	if len(ruleTags) > 0 {
 		if err := e.removeBatchedLocked(ctx, "rmrules", ruleTags); err != nil {
@@ -935,6 +1104,9 @@ func (e *Engine) removePerUserEgressLocked(ctx context.Context, emails []string)
 		if err := e.removeBatchedLocked(ctx, "rmo", outTags); err != nil {
 			return err
 		}
+	}
+	for _, em := range removed {
+		delete(e.egressUsers, em)
 	}
 	return nil
 }
