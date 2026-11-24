@@ -101,6 +101,23 @@ func (t *MetricsTracker) Seed(initial map[string][2]int64) {
 	}
 }
 
+// ResetOnRestart reconciles baseline counters after an external Xray restart
+// is detected (e.g. an inbound's live user count drops to 0). By comparing
+// against a fresh `statsquery` snapshot, any counters that still exist at or
+// above their previous values are preserved (preventing double-billing on
+// partial drift), while entries that disappeared or regressed after a real
+// restart are cleared so post-restart traffic is billed from 0.
+func (t *MetricsTracker) ResetOnRestart(current map[string][2]int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for email, prev := range t.last {
+		cur, ok := current[email]
+		if !ok || cur[0] < prev[0] || cur[1] < prev[1] {
+			delete(t.last, email)
+		}
+	}
+}
+
 // Apply computes monotonic deltas since the previous poll and attributes them
 // to hook. If an email carries a "<inboundTag>|<rawUser>" prefix (multi-inbound
 // topology mode), it routes to that exact inbound tag; otherwise defaultTag is used.

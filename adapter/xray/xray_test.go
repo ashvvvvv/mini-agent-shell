@@ -8,17 +8,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mini-agent-shell/core"
 	"mini-agent-shell/panelapi"
 )
 
 type fakeXrayRunner struct {
-	lsiJSON          string
-	inboundUsersJSON map[string]string
-	lsrulesJSON      string
-	lsoJSON          string
-	statsJSON        string
+	lsiJSON             string
+	lsiFailTimes        int
+	inboundUsersJSON    map[string]string
+	inboundUserCountErr error
+	lsrulesJSON         string
+	lsoJSON             string
+	statsJSON           string
+
+	liveByTag map[string]map[string]bool // auto-tracked live emails when nil -> initialized from inboundUsersJSON
 
 	calls       [][]string
 	subcmds     []string
@@ -28,6 +33,35 @@ type fakeXrayRunner struct {
 	rmuCalls    [][]string
 	rmrCalls    [][]string
 	rmoCalls    [][]string
+}
+
+func (f *fakeXrayRunner) ensureLive(tag string) map[string]bool {
+	if f.liveByTag == nil {
+		f.liveByTag = make(map[string]map[string]bool)
+	}
+	if m, ok := f.liveByTag[tag]; ok {
+		return m
+	}
+	m := make(map[string]bool)
+	if f.inboundUsersJSON != nil {
+		if raw, ok := f.inboundUsersJSON[tag]; ok {
+			if parsed, err := parseInboundUsersJSON([]byte(raw)); err == nil {
+				for em := range parsed {
+					m[em] = true
+				}
+			}
+		}
+	}
+	f.liveByTag[tag] = m
+	return m
+}
+
+func (f *fakeXrayRunner) simulateXrayRestart() {
+	f.liveByTag = make(map[string]map[string]bool)
+	f.inboundUsersJSON = map[string]string{}
+	f.lsrulesJSON = `{}`
+	f.lsoJSON = `{}`
+	f.statsJSON = `{}`
 }
 
 func (f *fakeXrayRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
@@ -41,7 +75,26 @@ func (f *fakeXrayRunner) Run(_ context.Context, _ string, args ...string) ([]byt
 
 	switch sub {
 	case "lsi":
+		if f.lsiFailTimes > 0 {
+			f.lsiFailTimes--
+			return nil, nil, fmt.Errorf("connection refused")
+		}
 		return []byte(f.lsiJSON), nil, nil
+	case "inboundusercount":
+		if f.inboundUserCountErr != nil {
+			return nil, nil, f.inboundUserCountErr
+		}
+		tag := ""
+		for _, a := range args[2:] {
+			if strings.HasPrefix(a, "-tag=") {
+				tag = strings.TrimPrefix(a, "-tag=")
+			}
+		}
+		cnt := len(f.ensureLive(tag))
+		if cnt == 0 {
+			return []byte(`{}`), nil, nil
+		}
+		return []byte(fmt.Sprintf(`{"count": %d}`, cnt)), nil, nil
 	case "inbounduser":
 		tag := ""
 		for _, a := range args[2:] {
@@ -76,6 +129,23 @@ func (f *fakeXrayRunner) Run(_ context.Context, _ string, args ...string) ([]byt
 			return nil, nil, err
 		}
 		f.aduPayloads = append(f.aduPayloads, m)
+		if inbs, ok := m["inbounds"].([]any); ok {
+			for _, rawInb := range inbs {
+				inb, _ := rawInb.(map[string]any)
+				tag, _ := inb["tag"].(string)
+				live := f.ensureLive(tag)
+				if settings, ok := inb["settings"].(map[string]any); ok {
+					if clients, ok := settings["clients"].([]any); ok {
+						for _, rawC := range clients {
+							c, _ := rawC.(map[string]any)
+							if em, _ := c["email"].(string); em != "" {
+								live[em] = true
+							}
+						}
+					}
+				}
+			}
+		}
 		return []byte("Added user(s)"), nil, nil
 	case "ado":
 		m, err := readLastArgJSON(args)
@@ -93,6 +163,21 @@ func (f *fakeXrayRunner) Run(_ context.Context, _ string, args ...string) ([]byt
 		return []byte(`{}`), nil, nil
 	case "rmu":
 		f.rmuCalls = append(f.rmuCalls, append([]string(nil), args[2:]...))
+		tag := ""
+		var emails []string
+		for _, a := range args[2:] {
+			if strings.HasPrefix(a, "-tag=") {
+				tag = strings.TrimPrefix(a, "-tag=")
+			} else if !strings.HasPrefix(a, "-") {
+				emails = append(emails, a)
+			}
+		}
+		if tag != "" {
+			live := f.ensureLive(tag)
+			for _, em := range emails {
+				delete(live, em)
+			}
+		}
 		return []byte("Removed user(s)"), nil, nil
 	case "rmrules":
 		f.rmrCalls = append(f.rmrCalls, append([]string(nil), args[2:]...))
@@ -204,14 +289,14 @@ func TestXrayAttachModeDiscoveryHotSyncAndStatsDelta(t *testing.T) {
 		t.Fatalf("unexpected adu client entry: %#v", c0)
 	}
 
-	// 2. Speed-limit-only change must execute ZERO xray CLI commands!
-	callsBefore := len(runner.calls)
+	// 2. Speed-limit-only change must execute ZERO mutation commands (only read-only inboundusercount probe)!
+	subBeforeSpeed := len(runner.subcmds)
 	u1Faster := panelapi.User{ID: 301, UUID: u1UUID, SpeedLimit: 200}
 	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1Faster, u2}); err != nil {
 		t.Fatalf("ApplyEngine speed limit only: %v", err)
 	}
-	if len(runner.calls) != callsBefore {
-		t.Fatalf("expected 0 CLI calls on speed-limit-only update, got %v", runner.calls[callsBefore:])
+	if got := strings.Join(runner.subcmds[subBeforeSpeed:], ","); got != "inboundusercount" {
+		t.Fatalf("expected only read-only inboundusercount on speed-limit-only update, got %q", got)
 	}
 
 	// 3. Poll before new traffic -> pre-attach historical counters must NOT be billed.
@@ -391,14 +476,14 @@ func TestXrayNativePerUserPassthroughLifecycle(t *testing.T) {
 		t.Fatalf("PollStats unexpectedly invoked CLI in UserPassthrough mode")
 	}
 
-	// Removing u1 must execute rmu -> rmrules -> rmo in exact order!
+	// Removing u1 must probe live count then execute rmu -> rmrules -> rmo in exact order!
 	subBeforeDel := len(runner.subcmds)
 	if err := userMgr.ApplyEngine(engine, []panelapi.User{u2}); err != nil {
 		t.Fatalf("ApplyEngine remove u1: %v", err)
 	}
 	delOrder := strings.Join(runner.subcmds[subBeforeDel:], ",")
-	if delOrder != "rmu,rmrules,rmo" {
-		t.Fatalf("remove command order = %q, want %q", delOrder, "rmu,rmrules,rmo")
+	if delOrder != "inboundusercount,rmu,rmrules,rmo" {
+		t.Fatalf("remove command order = %q, want %q", delOrder, "inboundusercount,rmu,rmrules,rmo")
 	}
 
 	if err := engine.Close(); err != nil {
@@ -814,5 +899,420 @@ func TestParseConfigFileMetaDokodemoDemuxAndVLESSEnc(t *testing.T) {
 	}
 	if inb.Flow != "xtls-rprx-vision" {
 		t.Fatalf("vless-reality-enc-in Flow = %q, want xtls-rprx-vision", inb.Flow)
+	}
+}
+
+func TestParseInboundUserCountJSON(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    int
+		wantErr bool
+	}{
+		{name: "empty", raw: "", want: 0},
+		{name: "empty object", raw: "{}", want: 0},
+		{name: "numeric count", raw: `{"count": 3}`, want: 3},
+		{name: "string count", raw: `{"count": "12"}`, want: 12},
+		{name: "with banner", raw: "Xray 26.11.9\n{\"count\": 1}\n", want: 1},
+		{name: "negative", raw: `{"count": -1}`, wantErr: true},
+		{name: "malformed", raw: `not json`, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseInboundUserCountJSON([]byte(tc.raw))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %q, got %d", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestXraySelfHealAfterExternalRestart(t *testing.T) {
+	u1UUID := "11111111-aaaa-bbbb-cccc-000000000001"
+	u2UUID := "22222222-aaaa-bbbb-cccc-000000000002"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [{
+				"tag": "vless-in",
+				"receiverSettings": {
+					"portList": 443,
+					"streamSettings": {"protocolName": "tcp", "securityType": "xray.transport.internet.reality.Config"}
+				},
+				"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+			}]
+		}`,
+		inboundUsersJSON: map[string]string{"vless-in": `{}`},
+		statsJSON:        `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u1 := panelapi.User{ID: 101, UUID: u1UUID}
+	u2 := panelapi.User{ID: 102, UUID: u2UUID}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+	if len(runner.aduPayloads) != 1 {
+		t.Fatalf("expected 1 initial adu payload, got %d", len(runner.aduPayloads))
+	}
+
+	// Simulate pre-restart traffic (1000 up, 2000 down for u1).
+	runner.statsJSON = `{"stat": [
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>uplink", "value": 1000},
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>downlink", "value": 2000}
+	]}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatalf("PollStats pre-restart: %v", err)
+	}
+	dPre := hook.SnapshotDelta()
+	hook.CommitSnapshot(dPre)
+
+	// Simulate external xray restart: in-memory users & stats wiped to 0.
+	runner.simulateXrayRestart()
+
+	// Next poll has IDENTICAL panel user list — must detect live=0 != expected=2 and re-add both users!
+	aduBefore := len(runner.aduPayloads)
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("ApplyEngine after restart: %v", err)
+	}
+	if len(runner.aduPayloads) != aduBefore+1 {
+		t.Fatalf("expected self-heal adu payload after xray restart, got %d new payloads", len(runner.aduPayloads)-aduBefore)
+	}
+	clients := runner.aduPayloads[len(runner.aduPayloads)-1]["inbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["clients"].([]any)
+	if len(clients) != 2 {
+		t.Fatalf("expected 2 re-added clients after restart, got %d", len(clients))
+	}
+	for _, raw := range clients {
+		c := raw.(map[string]any)
+		if c["flow"] != "xtls-rprx-vision" {
+			t.Fatalf("re-added client flow = %v, want xtls-rprx-vision", c["flow"])
+		}
+	}
+
+	// Post-restart traffic exceeds pre-restart counter (1500 > 1000): because
+	// ResetOnRestart cleared wiped baselines, the full 1500/2500 must be billed
+	// (no under-billing of 1000/2000!).
+	runner.statsJSON = `{"stat": [
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>uplink", "value": 1500},
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>downlink", "value": 2500}
+	]}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatalf("PollStats post-restart: %v", err)
+	}
+	dPost := hook.SnapshotDelta()
+	if got := dPost["vless-in"]["101"]; got != [2]int64{1500, 2500} {
+		t.Fatalf("post-restart delta = %v, want [1500 2500]", got)
+	}
+}
+
+func TestXraySelfHealPerUserPassthroughAfterRestart(t *testing.T) {
+	u1UUID := "aaaaaaaa-0000-0000-0000-000000000001"
+	u2UUID := "bbbbbbbb-0000-0000-0000-000000000002"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [{
+				"tag": "vless-in",
+				"receiverSettings": {"portList": 443},
+				"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+			}]
+		}`,
+		inboundUsersJSON: map[string]string{"vless-in": `{}`},
+		lsrulesJSON:      `{}`,
+		lsoJSON:          `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+		EgressProxy: &core.EgressEndpoint{
+			Host:            "127.0.0.1",
+			Port:            10809,
+			Username:        "sh_static",
+			Password:        "sh_secret",
+			UserPassthrough: true,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u1 := panelapi.User{ID: 1, UUID: u1UUID}
+	u2 := panelapi.User{ID: 2, UUID: u2UUID}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+
+	// Simulate external xray restart (users, rules, and outbounds all wiped).
+	runner.simulateXrayRestart()
+	subBefore := len(runner.subcmds)
+	adoBefore := len(runner.adoPayloads)
+	adrBefore := len(runner.adrPayloads)
+	aduBefore := len(runner.aduPayloads)
+
+	// Next poll with unchanged panel users must re-inject ado -> adrules -> adu!
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("self-heal apply: %v", err)
+	}
+	if len(runner.adoPayloads) != adoBefore+1 || len(runner.adrPayloads) != adrBefore+1 || len(runner.aduPayloads) != aduBefore+1 {
+		t.Fatalf("expected per-user ado+adrules+adu re-injection, got ado=%d adrules=%d adu=%d",
+			len(runner.adoPayloads)-adoBefore, len(runner.adrPayloads)-adrBefore, len(runner.aduPayloads)-aduBefore)
+	}
+	// Verify ordering: ado -> adrules -> adu so users never bypass SOCKS5 hub.
+	gotSeq := strings.Join(runner.subcmds[subBefore:], ",")
+	if !strings.HasSuffix(gotSeq, "ado,adrules,adu") {
+		t.Fatalf("self-heal command sequence = %q, expected suffix ado,adrules,adu", gotSeq)
+	}
+	outs := runner.adoPayloads[len(runner.adoPayloads)-1]["outbounds"].([]any)
+	if len(outs) != 2 {
+		t.Fatalf("expected 2 re-injected per-user outbounds, got %d", len(outs))
+	}
+}
+
+func TestXraySelfHealSharedEgressAfterRestart(t *testing.T) {
+	u1UUID := "cccccccc-0000-0000-0000-000000000001"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [{
+				"tag": "vless-in",
+				"receiverSettings": {"portList": 443},
+				"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+			}]
+		}`,
+		inboundUsersJSON: map[string]string{"vless-in": `{}`},
+		lsrulesJSON:      `{}`,
+		lsoJSON:          `{}`,
+		statsJSON:        `{}`,
+	}
+
+	userMgr := core.NewUserManager(500)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+		EgressProxy: &core.EgressEndpoint{
+			Host:     "127.0.0.1",
+			Port:     10809,
+			Username: "sh_user",
+			Password: "sh_pass",
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u1 := panelapi.User{ID: 1, UUID: u1UUID}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+
+	// Simulate external xray restart (shared egress outbound + rule + inbound user wiped).
+	runner.simulateXrayRestart()
+	adoBefore := len(runner.adoPayloads)
+	adrBefore := len(runner.adrPayloads)
+	aduBefore := len(runner.aduPayloads)
+
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("self-heal shared egress apply: %v", err)
+	}
+	if len(runner.adoPayloads) != adoBefore+1 || len(runner.adrPayloads) != adrBefore+1 || len(runner.aduPayloads) != aduBefore+1 {
+		t.Fatalf("expected shared egress + user re-injection, got ado=%d adrules=%d adu=%d",
+			len(runner.adoPayloads)-adoBefore, len(runner.adrPayloads)-adrBefore, len(runner.aduPayloads)-aduBefore)
+	}
+}
+
+func TestXraySelfHealPartialDriftNoDuplicateAddAndNoDoubleBilling(t *testing.T) {
+	u1UUID := "dddddddd-0000-0000-0000-000000000001"
+	u2UUID := "eeeeeeee-0000-0000-0000-000000000002"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [{
+				"tag": "vless-in",
+				"receiverSettings": {"portList": 443},
+				"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+			}]
+		}`,
+		inboundUsersJSON: map[string]string{"vless-in": `{}`},
+		statsJSON:        `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u1 := panelapi.User{ID: 1, UUID: u1UUID}
+	u2 := panelapi.User{ID: 2, UUID: u2UUID}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+
+	// u1 accumulates 500,000 bytes in live Xray (already billed & committed).
+	runner.statsJSON = `{"stat": [
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>uplink", "value": 500000},
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>downlink", "value": 500000}
+	]}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatalf("PollStats: %v", err)
+	}
+	hook.CommitSnapshot(hook.SnapshotDelta())
+
+	// Simulate partial drift (NOT a full restart): u2 vanished while u1 is still live in Xray.
+	delete(runner.liveByTag["vless-in"], u2UUID)
+	runner.inboundUsersJSON["vless-in"] = `{"users": [{"email": "` + u1UUID + `"}]}`
+
+	aduBefore := len(runner.aduPayloads)
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("partial drift reconcile: %v", err)
+	}
+	if len(runner.aduPayloads) != aduBefore+1 {
+		t.Fatalf("expected 1 adu payload for missing u2, got %d", len(runner.aduPayloads)-aduBefore)
+	}
+	clients := runner.aduPayloads[len(runner.aduPayloads)-1]["inbounds"].([]any)[0].(map[string]any)["settings"].(map[string]any)["clients"].([]any)
+	if len(clients) != 1 || clients[0].(map[string]any)["email"] != u2UUID {
+		t.Fatalf("expected ONLY missing u2 to be added (no duplicate u1), got %#v", clients)
+	}
+
+	// Next stats poll for u1 (+1000 bytes): MUST bill ONLY +1000, NOT double-bill 500,000!
+	runner.statsJSON = `{"stat": [
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>uplink", "value": 501000},
+		{"name": "user>>>` + u1UUID + `>>>traffic>>>downlink", "value": 501000}
+	]}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatalf("PollStats post-drift: %v", err)
+	}
+	d := hook.SnapshotDelta()
+	if got := d["vless-in"]["1"]; got != [2]int64{1000, 1000} {
+		t.Fatalf("delta for unaffected u1 = %v, want [1000 1000] (must not double-bill!)", got)
+	}
+}
+
+func TestXraySelfHealFallbackWhenInboundUserCountUnsupported(t *testing.T) {
+	u1UUID := "ffffffff-0000-0000-0000-000000000001"
+	runner := &fakeXrayRunner{
+		lsiJSON: `{
+			"inbounds": [{
+				"tag": "vless-in",
+				"receiverSettings": {"portList": 443},
+				"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+			}]
+		}`,
+		inboundUsersJSON:    map[string]string{"vless-in": `{}`},
+		inboundUserCountErr: fmt.Errorf("unknown subcommand inboundusercount"),
+		statsJSON:           `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	u1 := panelapi.User{ID: 1, UUID: u1UUID}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+
+	// Simulate restart with legacy xray lacking inboundusercount.
+	runner.simulateXrayRestart()
+	aduBefore := len(runner.aduPayloads)
+	subBefore := len(runner.subcmds)
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("fallback self-heal: %v", err)
+	}
+	if len(runner.aduPayloads) != aduBefore+1 {
+		t.Fatalf("expected adu via inbounduser fallback, got %d", len(runner.aduPayloads)-aduBefore)
+	}
+	// Verify inbounduser was called ONCE (reused from fallback, not duplicated).
+	inboundUserCalls := 0
+	for _, s := range runner.subcmds[subBefore:] {
+		if s == "inbounduser" {
+			inboundUserCalls++
+		}
+	}
+	if inboundUserCalls != 1 {
+		t.Fatalf("expected 1 inbounduser fallback call, got %d (%v)", inboundUserCalls, runner.subcmds[subBefore:])
+	}
+}
+
+func TestXrayStartAttachRetriesUntilAPIReady(t *testing.T) {
+	runner := &fakeXrayRunner{
+		lsiFailTimes: 2,
+		lsiJSON: `{
+			"inbounds": [{
+				"tag": "vless-in",
+				"receiverSettings": {"portList": 443},
+				"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+			}]
+		}`,
+		inboundUsersJSON: map[string]string{"vless-in": `{}`},
+		statsJSON:        `{}`,
+	}
+
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "xray",
+		APIAddr:    "127.0.0.1:10085",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.startRetryTimeout = 200 * time.Millisecond
+	engine.startRetryInterval = 5 * time.Millisecond
+
+	if err := engine.Start(); err != nil {
+		t.Fatalf("Start with delayed API readiness failed: %v", err)
+	}
+	lsiCalls := 0
+	for _, s := range runner.subcmds {
+		if s == "lsi" {
+			lsiCalls++
+		}
+	}
+	if lsiCalls != 3 {
+		t.Fatalf("expected 3 lsi attempts (2 fail + 1 pass), got %d", lsiCalls)
 	}
 }

@@ -72,23 +72,25 @@ func (d Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core
 }
 
 // Engine attaches to an official host `xray` daemon via its built-in API CLI
-// (`xray api lsi/inbounduser/adu/rmu/statsquery/ado/rmo/adrules/rmrules/lsrules/lso`)
+// (`xray api lsi/inbounduser/inboundusercount/adu/rmu/statsquery/ado/rmo/adrules/rmrules/lsrules/lso`)
 // and optionally routes egress through the shell's local SOCKS5 control hub —
 // including zero-patch native per-user SOCKS5 outbounds & routing rules when
 // UserPassthrough is enabled.
 type Engine struct {
-	opts    core.AttachOptions
-	bin     string
-	apiAddr string
-	hook    *core.TrafficHook
-	runner  Runner
-	tracker *MetricsTracker
+	opts               core.AttachOptions
+	bin                string
+	apiAddr            string
+	hook               *core.TrafficHook
+	runner             Runner
+	tracker            *MetricsTracker
+	startRetryTimeout  time.Duration
+	startRetryInterval time.Duration
 
 	mu           sync.Mutex
 	inbounds     map[string]inboundMeta
 	inboundOrder []string
-	liveUsers    map[string]map[string]liveInboundUser // tag -> initial live users before first sync
-	synced       map[string]bool                       // tag -> whether initial full reconciliation completed
+	liveUsers    map[string]map[string]liveInboundUser // tag -> live users snapshot before reconciliation
+	synced       map[string]bool                       // tag -> whether full reconciliation completed
 	egressUsers  map[string]struct{}                   // emails with dynamically injected per-user outbound+rule
 	dollarUser   bool                                  // optional O(1) "$USER" mode for patched xray (XRAY_EGRESS_DOLLAR_USER=1)
 	managedCmd   *exec.Cmd
@@ -97,8 +99,12 @@ type Engine struct {
 var _ core.Engine = (*Engine)(nil)
 
 func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner Runner) (*Engine, error) {
+	var startRetryTimeout time.Duration
 	if runner == nil {
 		runner = execRunner{}
+	}
+	if _, isExec := runner.(execRunner); isExec {
+		startRetryTimeout = 5 * time.Second
 	}
 	bin := strings.TrimSpace(opts.BinaryPath)
 	if bin == "" {
@@ -106,17 +112,19 @@ func NewEngineWithRunner(opts core.AttachOptions, hook *core.TrafficHook, runner
 	}
 	apiAddr := strings.TrimSpace(opts.APIAddr)
 	return &Engine{
-		opts:        opts,
-		bin:         bin,
-		apiAddr:     apiAddr,
-		hook:        hook,
-		runner:      runner,
-		tracker:     NewMetricsTracker(),
-		inbounds:    make(map[string]inboundMeta),
-		liveUsers:   make(map[string]map[string]liveInboundUser),
-		synced:      make(map[string]bool),
-		egressUsers: make(map[string]struct{}),
-		dollarUser:  strings.TrimSpace(os.Getenv("XRAY_EGRESS_DOLLAR_USER")) == "1",
+		opts:               opts,
+		bin:                bin,
+		apiAddr:            apiAddr,
+		hook:               hook,
+		runner:             runner,
+		tracker:            NewMetricsTracker(),
+		startRetryTimeout:  startRetryTimeout,
+		startRetryInterval: 250 * time.Millisecond,
+		inbounds:           make(map[string]inboundMeta),
+		liveUsers:          make(map[string]map[string]liveInboundUser),
+		synced:             make(map[string]bool),
+		egressUsers:        make(map[string]struct{}),
+		dollarUser:         strings.TrimSpace(os.Getenv("XRAY_EGRESS_DOLLAR_USER")) == "1",
 	}, nil
 }
 
@@ -149,20 +157,16 @@ func (e *Engine) Start() error {
 	}
 
 	// 2. Verify host xray gRPC API is reachable via `xray api lsi`; optionally
-	//    launch via -exec-start if configured.
+	//    launch via -exec-start if configured, or briefly wait in attach mode
+	//    when systemd restarts xray and this sidecar together.
 	lsiOut, lsiErr := e.runAPI(ctx, "lsi")
 	if lsiErr != nil && strings.TrimSpace(e.opts.ExecStart) != "" {
 		if err := e.launchExecStart(); err != nil {
 			return fmt.Errorf("launch xray via -exec-start: %w", err)
 		}
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			lsiOut, lsiErr = e.runAPI(ctx, "lsi")
-			if lsiErr == nil {
-				break
-			}
-			time.Sleep(250 * time.Millisecond)
-		}
+		lsiOut, lsiErr = e.waitForAPIReadyLocked(ctx, 5*time.Second)
+	} else if lsiErr != nil && e.startRetryTimeout > 0 {
+		lsiOut, lsiErr = e.waitForAPIReadyLocked(ctx, e.startRetryTimeout)
 	}
 	if lsiErr != nil {
 		return fmt.Errorf("attach to xray API at %s (%s api lsi): %w", e.apiAddr, e.bin, lsiErr)
@@ -272,12 +276,8 @@ func (e *Engine) Start() error {
 	//    over from a previous shell run, then hot-inject shared egress if needed.
 	if e.opts.EgressProxy != nil {
 		e.cleanupStaleEgressLocked(ctx)
-		if !e.opts.EgressProxy.UserPassthrough || e.dollarUser {
-			authUser := e.opts.EgressProxy.Username
-			if e.opts.EgressProxy.UserPassthrough && e.dollarUser {
-				authUser = "$USER"
-			}
-			if err := e.injectSharedEgressLocked(ctx, authUser); err != nil {
+		if !e.isNativePerUserEgress() {
+			if err := e.injectSharedEgressLocked(ctx, e.sharedEgressAuthUser()); err != nil {
 				return fmt.Errorf("inject xray egress proxy: %w", err)
 			}
 		}
@@ -336,6 +336,8 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 
 	ctx := context.Background()
 	perUserEgress := e.isNativePerUserEgress()
+	egressReconciled := false
+	metricsReconciled := false
 
 	for _, tag := range e.inboundOrder {
 		meta := e.inbounds[tag]
@@ -345,13 +347,67 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 			old = map[int]panelapi.User{}
 		}
 
+		// Detect external Xray restarts or live user-table drift before taking
+		// the incremental fast path. Comparing against the unique count in `old`
+		// ensures normal panel user additions/removals still use incremental
+		// diffs while an Xray restart (live=0 != expected>0) or partial drift
+		// triggers full state reconciliation (inbound users, dynamic egress
+		// outbounds/rules, and safe metrics baseline reconciliation).
+		if e.synced[tag] {
+			expectedLiveCount := e.countUniqueEmailsMapLocked(tag, old)
+			if expectedLiveCount > 0 {
+				liveCount, fallbackLive, err := e.queryLiveInboundUserCountLocked(ctx, tag)
+				if err != nil {
+					return fmt.Errorf("xray probe live user count for %q: %w", tag, err)
+				}
+				if liveCount != expectedLiveCount {
+					log.Printf("xray inbound %q: live user count drift detected (live=%d, expected=%d); reconciling state", tag, liveCount, expectedLiveCount)
+					if fallbackLive != nil {
+						e.liveUsers[tag] = fallbackLive
+					} else {
+						live, err := e.fetchLiveUsersLocked(ctx, tag)
+						if err != nil {
+							return fmt.Errorf("xray fetch live users for %q during reconcile: %w", tag, err)
+						}
+						e.liveUsers[tag] = live
+					}
+					if e.opts.EgressProxy != nil && !egressReconciled {
+						if perUserEgress {
+							if err := e.reconcilePerUserEgressCacheLocked(ctx); err != nil {
+								return fmt.Errorf("xray reconcile per-user egress for %q: %w", tag, err)
+							}
+						} else {
+							if err := e.ensureSharedEgressLocked(ctx); err != nil {
+								return fmt.Errorf("xray reconcile shared egress for %q: %w", tag, err)
+							}
+						}
+						egressReconciled = true
+					}
+					if !e.egressAccountsTraffic() && liveCount == 0 && !metricsReconciled {
+						if rawStats, err := e.runAPI(ctx, "statsquery", "-pattern", "user>>>"); err == nil {
+							if currentStats, parseErr := ParseStatsJSON(rawStats); parseErr == nil {
+								e.tracker.ResetOnRestart(currentStats)
+								metricsReconciled = true
+							}
+						}
+					}
+					e.synced[tag] = false
+				}
+			} else if e.opts.EgressProxy != nil && !perUserEgress && !egressReconciled && e.countUniqueEmailsSliceLocked(tag, next) > 0 {
+				if err := e.ensureSharedEgressLocked(ctx); err != nil {
+					return fmt.Errorf("xray ensure shared egress for %q: %w", tag, err)
+				}
+				egressReconciled = true
+			}
+		}
+
 		var toRemoveEmails []string
 		var toAddUsers []panelapi.User
 		var egressAddUsers []panelapi.User
 		var egressRemoveEmails []string
 
 		if !e.synced[tag] {
-			// Initial full reconciliation against live xray inbound users.
+			// Full reconciliation against live xray inbound users.
 			desiredByEmail := make(map[string]panelapi.User, len(next))
 			desiredOrder := make([]string, 0, len(next))
 			for _, u := range next {
@@ -371,6 +427,17 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 				if _, keep := desiredByEmail[existingEmail]; !keep {
 					toRemoveEmails = append(toRemoveEmails, existingEmail)
 				}
+			}
+			if perUserEgress {
+				for em := range e.egressUsers {
+					if !e.emailBelongsToInboundLocked(tag, em) {
+						continue
+					}
+					if _, keep := desiredByEmail[em]; !keep {
+						egressRemoveEmails = append(egressRemoveEmails, em)
+					}
+				}
+				sort.Strings(egressRemoveEmails)
 			}
 
 			flowMismatchCount := 0
@@ -480,6 +547,205 @@ func (e *Engine) egressAccountsTraffic() bool {
 
 func (e *Engine) isNativePerUserEgress() bool {
 	return e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough && !e.dollarUser
+}
+
+func (e *Engine) sharedEgressAuthUser() string {
+	if e.opts.EgressProxy == nil {
+		return ""
+	}
+	if e.opts.EgressProxy.UserPassthrough && e.dollarUser {
+		return "$USER"
+	}
+	return e.opts.EgressProxy.Username
+}
+
+func (e *Engine) waitForAPIReadyLocked(ctx context.Context, timeout time.Duration) ([]byte, error) {
+	interval := e.startRetryInterval
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	var out []byte
+	var err error
+	for {
+		out, err = e.runAPI(ctx, "lsi")
+		if err == nil {
+			return out, nil
+		}
+		if time.Now().After(deadline) {
+			return out, err
+		}
+		time.Sleep(interval)
+	}
+}
+
+func (e *Engine) countUniqueEmailsMapLocked(tag string, users map[int]panelapi.User) int {
+	if len(users) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		if em := e.userEmailLocked(tag, u); em != "" {
+			seen[em] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func (e *Engine) countUniqueEmailsSliceLocked(tag string, users []panelapi.User) int {
+	if len(users) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		if em := e.userEmailLocked(tag, u); em != "" {
+			seen[em] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func (e *Engine) emailBelongsToInboundLocked(tag, email string) bool {
+	if len(e.inboundOrder) <= 1 {
+		return true
+	}
+	return strings.HasPrefix(email, tag+"|")
+}
+
+// queryLiveInboundUserCountLocked probes an inbound's live user count via the
+// lightweight `xray api inboundusercount -tag=...` RPC. If an older host xray
+// binary lacks `inboundusercount`, it transparently falls back to `inbounduser`
+// and returns the already-fetched user map to avoid a duplicate RPC.
+func (e *Engine) queryLiveInboundUserCountLocked(ctx context.Context, tag string) (int, map[string]liveInboundUser, error) {
+	raw, err := e.runAPI(ctx, "inboundusercount", "-tag="+tag)
+	if err == nil {
+		if count, parseErr := parseInboundUserCountJSON(raw); parseErr == nil {
+			return count, nil, nil
+		}
+	}
+	live, fbErr := e.fetchLiveUsersLocked(ctx, tag)
+	if fbErr != nil {
+		if err != nil {
+			return 0, nil, err
+		}
+		return 0, nil, fbErr
+	}
+	return len(live), live, nil
+}
+
+func (e *Engine) fetchLiveUsersLocked(ctx context.Context, tag string) (map[string]liveInboundUser, error) {
+	rawUsers, err := e.runAPI(ctx, "inbounduser", "-tag="+tag)
+	if err != nil {
+		return nil, err
+	}
+	return parseInboundUsersJSON(rawUsers)
+}
+
+// reconcilePerUserEgressCacheLocked cross-checks our in-memory `egressUsers`
+// cache against live Xray routing rules and outbounds, purging stale entries
+// and any half-present orphans so full reconciliation cleanly re-injects them.
+func (e *Engine) reconcilePerUserEgressCacheLocked(ctx context.Context) error {
+	rawRules, err := e.runAPI(ctx, "lsrules")
+	if err != nil {
+		return fmt.Errorf("lsrules: %w", err)
+	}
+	ruleTags, err := parseListRulesJSON(rawRules, egressTagPrefix)
+	if err != nil {
+		return err
+	}
+	rawOuts, err := e.runAPI(ctx, "lso")
+	if err != nil {
+		return fmt.Errorf("lso: %w", err)
+	}
+	outTags, err := parseListOutboundsJSON(rawOuts, egressTagPrefix)
+	if err != nil {
+		return err
+	}
+
+	liveRules := make(map[string]bool, len(ruleTags))
+	for _, rt := range ruleTags {
+		liveRules[rt] = true
+	}
+	liveOuts := make(map[string]bool, len(outTags))
+	for _, ot := range outTags {
+		liveOuts[ot] = true
+	}
+
+	var orphanRules []string
+	var orphanOuts []string
+	for em := range e.egressUsers {
+		rt := egressUserRuleTag(em)
+		ot := egressUserOutboundTag(em)
+		if liveRules[rt] && liveOuts[ot] {
+			continue
+		}
+		if liveRules[rt] {
+			orphanRules = append(orphanRules, rt)
+		}
+		if liveOuts[ot] {
+			orphanOuts = append(orphanOuts, ot)
+		}
+		delete(e.egressUsers, em)
+	}
+	sort.Strings(orphanRules)
+	sort.Strings(orphanOuts)
+	if len(orphanRules) > 0 {
+		if err := e.removeBatchedLocked(ctx, "rmrules", orphanRules); err != nil {
+			return fmt.Errorf("cleanup orphan egress rules: %w", err)
+		}
+	}
+	if len(orphanOuts) > 0 {
+		if err := e.removeBatchedLocked(ctx, "rmo", orphanOuts); err != nil {
+			return fmt.Errorf("cleanup orphan egress outbounds: %w", err)
+		}
+	}
+	return nil
+}
+
+// ensureSharedEgressLocked verifies that the shared SOCKS5 egress outbound and
+// routing rule still exist in live Xray (re-injecting them if Xray restarted).
+func (e *Engine) ensureSharedEgressLocked(ctx context.Context) error {
+	rawRules, err := e.runAPI(ctx, "lsrules")
+	if err != nil {
+		return fmt.Errorf("lsrules: %w", err)
+	}
+	ruleTags, err := parseListRulesJSON(rawRules, egressTagPrefix)
+	if err != nil {
+		return err
+	}
+	rawOuts, err := e.runAPI(ctx, "lso")
+	if err != nil {
+		return fmt.Errorf("lso: %w", err)
+	}
+	outTags, err := parseListOutboundsJSON(rawOuts, egressTagPrefix)
+	if err != nil {
+		return err
+	}
+
+	hasRule := false
+	for _, rt := range ruleTags {
+		if rt == sharedEgressRuleTag {
+			hasRule = true
+			break
+		}
+	}
+	hasOut := false
+	for _, ot := range outTags {
+		if ot == sharedEgressOutTag {
+			hasOut = true
+			break
+		}
+	}
+	if hasRule && hasOut {
+		return nil
+	}
+	if hasRule {
+		_ = e.removeBatchedLocked(ctx, "rmrules", []string{sharedEgressRuleTag})
+	}
+	if hasOut {
+		_ = e.removeBatchedLocked(ctx, "rmo", []string{sharedEgressOutTag})
+	}
+	return e.injectSharedEgressLocked(ctx, e.sharedEgressAuthUser())
 }
 
 func (e *Engine) userEmailLocked(tag string, u panelapi.User) string {

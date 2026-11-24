@@ -306,12 +306,21 @@ install_service() {
   [ -n "$EXTRA_ARGS" ] && exec_cmd+=" ${EXTRA_ARGS}"
 
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
+  local part_of_line=""
+  if [ "$CORE" = "xray" ] && [ -z "$EXEC_START" ]; then
+    part_of_line="PartOf=${after_unit}"
+  fi
   {
     cat <<EOF
 [Unit]
 Description=mini-agent-shell (${CORE} sidecar: ${SERVICE_NAME})
 After=network-online.target ${after_unit}
 Wants=network-online.target
+EOF
+    if [ -n "$part_of_line" ]; then
+      printf '%s\n' "$part_of_line"
+    fi
+    cat <<EOF
 
 [Service]
 Type=simple

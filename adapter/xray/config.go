@@ -646,6 +646,30 @@ func parseInboundUsersJSON(raw []byte) (map[string]liveInboundUser, error) {
 	return out, nil
 }
 
+// parseInboundUserCountJSON parses the JSON output of
+// `xray api inboundusercount -tag=...`. Proto3 JSON omits zero-valued fields,
+// so `{}` (or empty output) represents 0 live users.
+func parseInboundUserCountJSON(raw []byte) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) {
+		return 0, nil
+	}
+	objBytes, err := extractJSONObject(trimmed)
+	if err != nil {
+		return 0, err
+	}
+	var resp struct {
+		Count flexInt64 `json:"count"`
+	}
+	if err := json.Unmarshal(objBytes, &resp); err != nil {
+		return 0, fmt.Errorf("parse xray inboundusercount json: %w", err)
+	}
+	if resp.Count < 0 {
+		return 0, fmt.Errorf("parse xray inboundusercount json: negative count %d", resp.Count)
+	}
+	return int(resp.Count), nil
+}
+
 // parseListRulesJSON parses `xray api lsrules` and returns all ruleTags matching prefix.
 func parseListRulesJSON(raw []byte, prefix string) ([]string, error) {
 	trimmed := bytes.TrimSpace(raw)
