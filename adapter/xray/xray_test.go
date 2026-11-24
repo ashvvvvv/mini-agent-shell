@@ -24,6 +24,7 @@ type fakeXrayRunner struct {
 	statsJSON              string
 	trackEgress            bool
 	enforceUniqueOutbounds bool
+	enforceStrictUsers     bool
 	failOnce               map[string]error
 
 	liveByTag    map[string]map[string]bool // auto-tracked live emails when nil -> initialized from inboundUsersJSON
@@ -193,6 +194,25 @@ func (f *fakeXrayRunner) Run(_ context.Context, _ string, args ...string) ([]byt
 		if err != nil {
 			return nil, nil, err
 		}
+		if f.enforceStrictUsers {
+			if inbs, ok := m["inbounds"].([]any); ok {
+				for _, rawInb := range inbs {
+					inb, _ := rawInb.(map[string]any)
+					tag, _ := inb["tag"].(string)
+					live := f.ensureLive(tag)
+					if settings, ok := inb["settings"].(map[string]any); ok {
+						if clients, ok := settings["clients"].([]any); ok {
+							for _, rawC := range clients {
+								c, _ := rawC.(map[string]any)
+								if em, _ := c["email"].(string); em != "" && live[em] {
+									return nil, nil, fmt.Errorf("user %s already exists in %s", em, tag)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 		f.aduPayloads = append(f.aduPayloads, m)
 		if inbs, ok := m["inbounds"].([]any); ok {
 			for _, rawInb := range inbs {
@@ -266,6 +286,13 @@ func (f *fakeXrayRunner) Run(_ context.Context, _ string, args ...string) ([]byt
 		}
 		if tag != "" {
 			live := f.ensureLive(tag)
+			if f.enforceStrictUsers {
+				for _, em := range emails {
+					if !live[em] {
+						return nil, nil, fmt.Errorf("user %s not found in %s", em, tag)
+					}
+				}
+			}
 			for _, em := range emails {
 				delete(live, em)
 			}
@@ -1838,4 +1865,421 @@ func TestXrayInboundDirtyBitRecoversFromPartialAddFailure(t *testing.T) {
 	if runner.liveByTag["vless-in"][u1UUID] || !runner.liveByTag["vless-in"][u2UUID] {
 		t.Fatalf("expected live={u2}, got %v", runner.liveByTag["vless-in"])
 	}
+}
+
+func countSubcmd(subcmds []string, target string) int {
+	n := 0
+	for _, s := range subcmds {
+		if s == target {
+			n++
+		}
+	}
+	return n
+}
+
+func extractRMUEmails(args []string) []string {
+	var emails []string
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			emails = append(emails, a)
+		}
+	}
+	return emails
+}
+
+func extractADUClientCreds(t *testing.T, payload map[string]any) map[string]string {
+	t.Helper()
+	out := make(map[string]string)
+	inbs, ok := payload["inbounds"].([]any)
+	if !ok || len(inbs) != 1 {
+		t.Fatalf("expected 1 inbound in adu payload, got %v", payload)
+	}
+	inb := inbs[0].(map[string]any)
+	settings := inb["settings"].(map[string]any)
+	clients := settings["clients"].([]any)
+	for _, rawC := range clients {
+		c := rawC.(map[string]any)
+		em, _ := c["email"].(string)
+		if _, dup := out[em]; dup {
+			t.Fatalf("duplicate client email %q in adu payload: %v", em, clients)
+		}
+		pass, _ := c["password"].(string)
+		if pass == "" {
+			pass, _ = c["id"].(string)
+		}
+		out[em] = pass
+	}
+	return out
+}
+
+func TestXrayFullReconcileUpdatesRotatedTrojanAndShadowsocksPasswords(t *testing.T) {
+	u1UUID := "11111111-aaaa-bbbb-cccc-000000000001"
+	u2UUID := "22222222-aaaa-bbbb-cccc-000000000002"
+	u3UUID := "33333333-aaaa-bbbb-cccc-000000000003"
+
+	protocols := []struct {
+		name           string
+		tag            string
+		lsiJSON        string
+		accountKeyName string
+	}{
+		{
+			name: "trojan",
+			tag:  "trojan-in",
+			lsiJSON: `{
+				"inbounds": [{
+					"tag": "trojan-in",
+					"receiverSettings": {"portList": 443},
+					"proxySettings": {"_TypedMessage_": "xray.proxy.trojan.ServerConfig"}
+				}]
+			}`,
+			accountKeyName: "password",
+		},
+		{
+			name: "shadowsocks",
+			tag:  "ss-in",
+			lsiJSON: `{
+				"inbounds": [{
+					"tag": "ss-in",
+					"receiverSettings": {"portList": 8388},
+					"proxySettings": {"_TypedMessage_": "xray.proxy.shadowsocks.ServerConfig", "method": "aes-256-gcm"}
+				}]
+			}`,
+			accountKeyName: "password",
+		},
+		{
+			name: "shadowsocks2022",
+			tag:  "ss2022-in",
+			lsiJSON: `{
+				"inbounds": [{
+					"tag": "ss2022-in",
+					"receiverSettings": {"portList": 8389},
+					"proxySettings": {
+						"_TypedMessage_": "xray.proxy.shadowsocks_2022.MultiUserServerConfig",
+						"method": "2022-blake3-aes-128-gcm",
+						"key": "c2VydmVyLWtleS0xMjM0NTY="
+					}
+				}]
+			}`,
+			accountKeyName: "key",
+		},
+	}
+
+	for _, tc := range protocols {
+		t.Run("periodic-layer1/"+tc.name, func(t *testing.T) {
+			runner := &fakeXrayRunner{
+				lsiJSON:            tc.lsiJSON,
+				inboundUsersJSON:   map[string]string{tc.tag: `{}`},
+				statsJSON:          `{}`,
+				enforceStrictUsers: true,
+			}
+			now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+			userMgr := core.NewUserManager(0)
+			hook := core.NewTrafficHook(userMgr)
+			engine, err := NewEngineWithRunner(core.AttachOptions{
+				BinaryPath: "xray",
+				APIAddr:    "127.0.0.1:10085",
+			}, hook, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine.nowFn = func() time.Time { return now }
+			engine.fullReconcileInterval = 5 * time.Minute
+			if err := engine.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			u1Old := panelapi.User{ID: 1, UUID: u1UUID, Password: "pass-old-1"}
+			u2 := panelapi.User{ID: 2, UUID: u2UUID, Password: "pass-keep-2"}
+			if err := userMgr.ApplyEngine(engine, []panelapi.User{u1Old, u2}); err != nil {
+				t.Fatalf("initial apply: %v", err)
+			}
+
+			// Clear static JSON so inbounduser returns ONLY {"email": ...} (no account field),
+			// exercising Layer 1 (core.UserChanges) on the periodic full-reconcile tick.
+			runner.inboundUsersJSON = nil
+			inbCallsBefore := countSubcmd(runner.subcmds, "inbounduser")
+			rmuBefore := len(runner.rmuCalls)
+			aduBefore := len(runner.aduPayloads)
+			subBefore := len(runner.subcmds)
+
+			now = now.Add(5 * time.Minute)
+			u1New := panelapi.User{ID: 1, UUID: u1UUID, Password: "pass-rotated-1"}
+			if err := userMgr.ApplyEngine(engine, []panelapi.User{u1New, u2}); err != nil {
+				t.Fatalf("periodic full-reconcile password rotation failed: %v", err)
+			}
+
+			if got := countSubcmd(runner.subcmds, "inbounduser"); got != inbCallsBefore+1 {
+				t.Fatalf("expected periodic full reconcile to fetch inbounduser once, delta=%d", got-inbCallsBefore)
+			}
+			if len(runner.rmuCalls) != rmuBefore+1 {
+				t.Fatalf("expected exactly 1 rmu call for rotated user, got %v", runner.rmuCalls[rmuBefore:])
+			}
+			rmuEmails := extractRMUEmails(runner.rmuCalls[rmuBefore])
+			if len(rmuEmails) != 1 || rmuEmails[0] != u1UUID {
+				t.Fatalf("expected rmu=[%s] only (unchanged user must not be touched), got %v", u1UUID, rmuEmails)
+			}
+			if len(runner.aduPayloads) != aduBefore+1 {
+				t.Fatalf("expected exactly 1 adu call for rotated user, got %d", len(runner.aduPayloads)-aduBefore)
+			}
+			creds := extractADUClientCreds(t, runner.aduPayloads[aduBefore])
+			if len(creds) != 1 || creds[u1UUID] != "pass-rotated-1" {
+				t.Fatalf("expected adu with {%s: pass-rotated-1} only, got %v", u1UUID, creds)
+			}
+			rmuIdx, aduIdx := -1, -1
+			for i, s := range runner.subcmds[subBefore:] {
+				if s == "rmu" && rmuIdx < 0 {
+					rmuIdx = i
+				}
+				if s == "adu" && aduIdx < 0 {
+					aduIdx = i
+				}
+			}
+			if rmuIdx < 0 || aduIdx < 0 || rmuIdx >= aduIdx {
+				t.Fatalf("expected rmu strictly before adu, subcmds=%v", runner.subcmds[subBefore:])
+			}
+		})
+
+		t.Run("cold-attach-layer2/"+tc.name, func(t *testing.T) {
+			initialUsersJSON := fmt.Sprintf(`{
+				"users": [
+					{"email": %q, "account": {%q: "stale-pass-1"}},
+					{"email": %q, "account": {%q: "keep-pass-2"}},
+					{"email": %q}
+				]
+			}`, u1UUID, tc.accountKeyName, u2UUID, tc.accountKeyName, u3UUID)
+
+			runner := &fakeXrayRunner{
+				lsiJSON:            tc.lsiJSON,
+				inboundUsersJSON:   map[string]string{tc.tag: initialUsersJSON},
+				statsJSON:          `{}`,
+				enforceStrictUsers: true,
+			}
+			userMgr := core.NewUserManager(0)
+			hook := core.NewTrafficHook(userMgr)
+			engine, err := NewEngineWithRunner(core.AttachOptions{
+				BinaryPath: "xray",
+				APIAddr:    "127.0.0.1:10085",
+			}, hook, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := engine.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+
+			// Cold attach: len(old)==0. Layer 2 must reconcile u1 (stale live credential),
+			// leave u2 (matching credential) and u3 (missing account field) untouched.
+			u1 := panelapi.User{ID: 1, UUID: u1UUID, Password: "fresh-pass-1"}
+			u2 := panelapi.User{ID: 2, UUID: u2UUID, Password: "keep-pass-2"}
+			u3 := panelapi.User{ID: 3, UUID: u3UUID, Password: "any-pass-3"}
+			if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2, u3}); err != nil {
+				t.Fatalf("cold attach apply failed: %v", err)
+			}
+
+			if len(runner.rmuCalls) != 1 {
+				t.Fatalf("expected exactly 1 rmu call for stale credential user, got %v", runner.rmuCalls)
+			}
+			rmuEmails := extractRMUEmails(runner.rmuCalls[0])
+			if len(rmuEmails) != 1 || rmuEmails[0] != u1UUID {
+				t.Fatalf("expected rmu=[%s] only, got %v", u1UUID, rmuEmails)
+			}
+			if len(runner.aduPayloads) != 1 {
+				t.Fatalf("expected exactly 1 adu call for stale credential user, got %d", len(runner.aduPayloads))
+			}
+			creds := extractADUClientCreds(t, runner.aduPayloads[0])
+			if len(creds) != 1 || creds[u1UUID] != "fresh-pass-1" {
+				t.Fatalf("expected adu with {%s: fresh-pass-1} only, got %v", u1UUID, creds)
+			}
+		})
+	}
+}
+
+func TestXrayDirtyInboundRecoversWhenUnsynced(t *testing.T) {
+	staleUUID := "00000000-dddd-0000-0000-000000000000"
+	strayCUUID := "33333333-dddd-0000-0000-00000000000c"
+	u1UUID := "11111111-dddd-0000-0000-000000000001"
+	u2UUID := "22222222-dddd-0000-0000-000000000002"
+	vlessLSI := `{
+		"inbounds": [{
+			"tag": "vless-in",
+			"receiverSettings": {"portList": 443},
+			"proxySettings": {"_TypedMessage_": "xray.proxy.vless.inbound.Config", "decryption": "none"}
+		}]
+	}`
+
+	t.Run("initial-sync-partial-failure", func(t *testing.T) {
+		runner := &fakeXrayRunner{
+			lsiJSON: vlessLSI,
+			liveByTag: map[string]map[string]bool{
+				"vless-in": {staleUUID: true, u1UUID: true},
+			},
+			statsJSON:          `{}`,
+			enforceStrictUsers: true,
+		}
+		userMgr := core.NewUserManager(0)
+		hook := core.NewTrafficHook(userMgr)
+		engine, err := NewEngineWithRunner(core.AttachOptions{
+			BinaryPath: "xray",
+			APIAddr:    "127.0.0.1:10085",
+		}, hook, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		u1 := panelapi.User{ID: 1, UUID: u1UUID}
+		u2 := panelapi.User{ID: 2, UUID: u2UUID}
+		// rmu(stale) succeeds, then adu(u2) fails while e.synced["vless-in"] is still false.
+		runner.failOnce = map[string]error{"adu": fmt.Errorf("injected adu failure")}
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err == nil {
+			t.Fatalf("expected error from injected adu failure")
+		}
+		if engine.synced["vless-in"] {
+			t.Fatalf("expected synced[vless-in]=false after partial initial sync failure")
+		}
+		if !engine.dirtyInbounds["vless-in"] {
+			t.Fatalf("expected dirtyInbounds[vless-in]=true after partial initial sync failure")
+		}
+		if runner.liveByTag["vless-in"][staleUUID] {
+			t.Fatalf("expected stale user already removed from live Xray")
+		}
+
+		inbBefore := countSubcmd(runner.subcmds, "inbounduser")
+		rmuBefore := len(runner.rmuCalls)
+
+		// Retry tick MUST re-fetch inbounduser despite synced==false, MUST NOT re-call rmu(stale),
+		// and must converge cleanly to {u1, u2}.
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+			t.Fatalf("retry after initial-sync partial failure failed: %v", err)
+		}
+		if got := countSubcmd(runner.subcmds, "inbounduser"); got != inbBefore+1 {
+			t.Fatalf("expected retry tick to fetch inbounduser once, delta=%d", got-inbBefore)
+		}
+		if len(runner.rmuCalls) != rmuBefore {
+			t.Fatalf("expected 0 additional rmu calls on retry, got %v", runner.rmuCalls[rmuBefore:])
+		}
+		if engine.dirtyInbounds["vless-in"] || !engine.synced["vless-in"] {
+			t.Fatalf("expected dirty=false synced=true, got dirty=%v synced=%v", engine.dirtyInbounds["vless-in"], engine.synced["vless-in"])
+		}
+		live := runner.liveByTag["vless-in"]
+		if len(live) != 2 || !live[u1UUID] || !live[u2UUID] {
+			t.Fatalf("expected live={u1, u2}, got %v", live)
+		}
+	})
+
+	t.Run("full-reconcile-partial-failure", func(t *testing.T) {
+		runner := &fakeXrayRunner{
+			lsiJSON:            vlessLSI,
+			inboundUsersJSON:   map[string]string{"vless-in": `{}`},
+			statsJSON:          `{}`,
+			enforceStrictUsers: true,
+		}
+		now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+		userMgr := core.NewUserManager(0)
+		hook := core.NewTrafficHook(userMgr)
+		engine, err := NewEngineWithRunner(core.AttachOptions{
+			BinaryPath: "xray",
+			APIAddr:    "127.0.0.1:10085",
+		}, hook, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine.nowFn = func() time.Time { return now }
+		engine.fullReconcileInterval = 5 * time.Minute
+		if err := engine.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+
+		u1 := panelapi.User{ID: 1, UUID: u1UUID}
+		u2 := panelapi.User{ID: 2, UUID: u2UUID}
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+			t.Fatalf("initial apply: %v", err)
+		}
+		runner.inboundUsersJSON = nil
+		runner.liveByTag["vless-in"][strayCUUID] = true
+
+		// Trigger periodic 5m full reconcile: Stage 1 sets synced=false, Stage 2 removes strayC,
+		// Stage 4 fails on adu(u2).
+		now = now.Add(5 * time.Minute)
+		runner.failOnce = map[string]error{"adu": fmt.Errorf("injected adu failure")}
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err == nil {
+			t.Fatalf("expected error from injected adu failure")
+		}
+		if engine.synced["vless-in"] {
+			t.Fatalf("expected synced[vless-in]=false after partial full-reconcile failure")
+		}
+		if !engine.dirtyInbounds["vless-in"] {
+			t.Fatalf("expected dirtyInbounds[vless-in]=true after partial full-reconcile failure")
+		}
+		if runner.liveByTag["vless-in"][strayCUUID] {
+			t.Fatalf("expected strayC already removed from live Xray")
+		}
+
+		inbBefore := countSubcmd(runner.subcmds, "inbounduser")
+		rmuBefore := len(runner.rmuCalls)
+
+		// Retry tick (only 10s later, well before next 5m interval) MUST refresh inbounduser
+		// because dirtyInbounds is checked even when synced==false, MUST NOT re-call rmu(strayC),
+		// and must converge to {u1, u2}.
+		now = now.Add(10 * time.Second)
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+			t.Fatalf("retry after full-reconcile partial failure failed: %v", err)
+		}
+		if got := countSubcmd(runner.subcmds, "inbounduser"); got != inbBefore+1 {
+			t.Fatalf("expected retry tick to fetch inbounduser once, delta=%d", got-inbBefore)
+		}
+		if len(runner.rmuCalls) != rmuBefore {
+			t.Fatalf("expected 0 additional rmu calls on retry, got %v", runner.rmuCalls[rmuBefore:])
+		}
+		if engine.dirtyInbounds["vless-in"] || !engine.synced["vless-in"] {
+			t.Fatalf("expected dirty=false synced=true, got dirty=%v synced=%v", engine.dirtyInbounds["vless-in"], engine.synced["vless-in"])
+		}
+		live := runner.liveByTag["vless-in"]
+		if len(live) != 2 || !live[u1UUID] || !live[u2UUID] {
+			t.Fatalf("expected live={u1, u2}, got %v", live)
+		}
+	})
+
+	t.Run("start-inbounduser-failure-refetches-live", func(t *testing.T) {
+		runner := &fakeXrayRunner{
+			lsiJSON: vlessLSI,
+			liveByTag: map[string]map[string]bool{
+				"vless-in": {staleUUID: true, u1UUID: true},
+			},
+			statsJSON:          `{}`,
+			enforceStrictUsers: true,
+			failOnce:           map[string]error{"inbounduser": fmt.Errorf("transient start inbounduser error")},
+		}
+		userMgr := core.NewUserManager(0)
+		hook := core.NewTrafficHook(userMgr)
+		engine, err := NewEngineWithRunner(core.AttachOptions{
+			BinaryPath: "xray",
+			APIAddr:    "127.0.0.1:10085",
+		}, hook, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.Start(); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if engine.liveUsers["vless-in"] != nil {
+			t.Fatalf("expected nil liveUsers after failed Start inbounduser, got %v", engine.liveUsers["vless-in"])
+		}
+
+		u1 := panelapi.User{ID: 1, UUID: u1UUID}
+		u2 := panelapi.User{ID: 2, UUID: u2UUID}
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+			t.Fatalf("first apply after Start inbounduser failure failed: %v", err)
+		}
+		if engine.dirtyInbounds["vless-in"] || !engine.synced["vless-in"] {
+			t.Fatalf("expected dirty=false synced=true, got dirty=%v synced=%v", engine.dirtyInbounds["vless-in"], engine.synced["vless-in"])
+		}
+		live := runner.liveByTag["vless-in"]
+		if len(live) != 2 || !live[u1UUID] || !live[u2UUID] {
+			t.Fatalf("expected live={u1, u2}, got %v", live)
+		}
+	})
 }

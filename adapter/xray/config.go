@@ -602,11 +602,14 @@ func xrayCipherEnumToName(v string) string {
 
 type liveInboundUser struct {
 	Flow       string
+	ID         string
+	Password   string
+	Key        string
 	HasAccount bool
 }
 
 // parseInboundUsersJSON parses the JSON output of `xray api inbounduser -tag=...`
-// and returns a map of live email -> liveInboundUser (including account.flow when present).
+// and returns a map of live email -> liveInboundUser (including account fields when present).
 func parseInboundUsersJSON(raw []byte) (map[string]liveInboundUser, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) {
@@ -635,15 +638,41 @@ func parseInboundUsersJSON(raw []byte) (map[string]liveInboundUser, error) {
 		if len(accRaw) > 0 && !bytes.Equal(accRaw, []byte("null")) {
 			info.HasAccount = true
 			var acc struct {
-				Flow string `json:"flow"`
+				Flow     string `json:"flow"`
+				ID       string `json:"id"`
+				Password string `json:"password"`
+				Key      string `json:"key"`
 			}
 			if err := json.Unmarshal(accRaw, &acc); err == nil {
 				info.Flow = strings.TrimSpace(acc.Flow)
+				info.ID = strings.TrimSpace(acc.ID)
+				info.Password = acc.Password
+				info.Key = acc.Key
 			}
 		}
 		out[u.Email] = info
 	}
 	return out, nil
+}
+
+func liveUserCredentialMismatch(meta inboundMeta, existing liveInboundUser, desired panelapi.User) bool {
+	if !existing.HasAccount {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(meta.Protocol)) {
+	case "vless", "vmess":
+		wantID := strings.TrimSpace(desired.UUID)
+		return existing.ID != "" && wantID != "" && !strings.EqualFold(existing.ID, wantID)
+	case "trojan", "shadowsocks":
+		wantPass := firstNonEmpty(desired.Password, desired.UUID)
+		return existing.Password != "" && wantPass != "" && existing.Password != wantPass
+	case "shadowsocks2022":
+		wantKey := firstNonEmpty(desired.Password, desired.UUID)
+		liveKey := firstNonEmpty(existing.Key, existing.Password)
+		return liveKey != "" && wantKey != "" && liveKey != wantKey
+	default:
+		return false
+	}
 }
 
 // parseInboundUserCountJSON parses the JSON output of

@@ -41,6 +41,7 @@ type mockHysteriaStatsServer struct {
 	kicked      [][]string
 	kickEntered chan struct{}
 	kickGate    chan struct{}
+	onRequest   func() int
 }
 
 func startMockHysteriaStatsServer(t *testing.T, secret, initialTraffic string) *mockHysteriaStatsServer {
@@ -109,6 +110,15 @@ func (s *mockHysteriaStatsServer) serve() {
 			if contentLen > 0 {
 				body = make([]byte, contentLen)
 				_, _ = io.ReadFull(br, body)
+			}
+			s.mu.Lock()
+			onRequest := s.onRequest
+			s.mu.Unlock()
+			if onRequest != nil {
+				if status := onRequest(); status != 0 {
+					_, _ = conn.Write([]byte(fmt.Sprintf("HTTP/1.1 %d Retry\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", status)))
+					return
+				}
 			}
 			if !authOK {
 				_, _ = conn.Write([]byte("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
@@ -985,14 +995,41 @@ func TestHysteriaManagedJSONRollsBackConfigOnProbeFailure(t *testing.T) {
 		_ = os.Chmod(cfgPath, 0o640)
 	}
 
-	// -exec-start copies cfgPath to seenPath to prove cfgPath WAS rewritten before
-	// launch, then trafficStats returns 401 and Start() must rollback cfgPath!
+	// -exec-start atomically snapshots cfgPath via a sibling temp file to prove cfgPath
+	// WAS rewritten before launch, while mock.onRequest waits for seenPath before returning
+	// 401 so Kill()+rollback cannot race with the copy.
+	seenTmp := filepath.Join(dir, "seen_during_exec.tmp")
 	var execCmd string
 	if runtime.GOOS == "windows" {
-		execCmd = fmt.Sprintf(`copy /Y "%s" "%s" >NUL`, cfgPath, seenPath)
+		// Go's exec.Command("cmd", "/C", ...) escapes literal quotes as \",
+		// which breaks cmd.exe parsing; pass pre-quoted paths via env vars.
+		t.Setenv("HY2_TEST_SRC", `"`+cfgPath+`"`)
+		t.Setenv("HY2_TEST_TMP", `"`+seenTmp+`"`)
+		t.Setenv("HY2_TEST_DST", `"`+seenPath+`"`)
+		execCmd = `copy /Y %HY2_TEST_SRC% %HY2_TEST_TMP% >NUL && move /Y %HY2_TEST_TMP% %HY2_TEST_DST% >NUL`
 	} else {
-		execCmd = fmt.Sprintf(`cp %q %q`, cfgPath, seenPath)
+		execCmd = fmt.Sprintf(`cp %q %q && mv %q %q`, cfgPath, seenTmp, seenTmp, seenPath)
 	}
+	waitAttempts := 0
+	mock.mu.Lock()
+	mock.onRequest = func() int {
+		mock.mu.Lock()
+		waitAttempts++
+		attempt := waitAttempts
+		mock.mu.Unlock()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, statErr := os.Stat(seenPath); statErr == nil {
+				return 0
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if attempt < 3 {
+			return 503
+		}
+		return 0
+	}
+	mock.mu.Unlock()
 
 	eng, _ := NewEngine(core.AttachOptions{
 		ConfigPath: cfgPath,
@@ -1008,11 +1045,13 @@ func TestHysteriaManagedJSONRollsBackConfigOnProbeFailure(t *testing.T) {
 		t.Fatalf("expected managed Start() to fail on 401 probe, got %v", err)
 	}
 
-	// Confirm the managed config WAS rewritten prior to exec (best effort if exec finished fast).
-	if seenBytes, readErr := os.ReadFile(seenPath); readErr == nil {
-		if !strings.Contains(string(seenBytes), egressOutboundName) {
-			t.Fatalf("expected rewritten config seen by child to include %s, got:\n%s", egressOutboundName, seenBytes)
-		}
+	// Confirm the managed config WAS rewritten prior to exec.
+	seenBytes, readErr := os.ReadFile(seenPath)
+	if readErr != nil {
+		t.Fatalf("expected child process to snapshot rewritten config at %s: %v", seenPath, readErr)
+	}
+	if !strings.Contains(string(seenBytes), egressOutboundName) {
+		t.Fatalf("expected rewritten config seen by child to include %s, got:\n%s", egressOutboundName, seenBytes)
 	}
 
 	// M-04 CRITICAL ASSERTION: cfgPath on disk MUST be restored byte-for-byte to originalJSON!

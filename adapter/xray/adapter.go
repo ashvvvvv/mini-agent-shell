@@ -403,14 +403,15 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 
 		expectedLiveCount := e.countUniqueEmailsMapLocked(tag, old)
 
+		needLiveFetch := false
+		var fallbackLive map[string]liveInboundUser
+		liveCount := -1
+
 		if e.synced[tag] {
-			forceFull := e.dirtyInbounds[tag] ||
+			needLiveFetch = e.dirtyInbounds[tag] ||
 				(e.fullReconcileInterval > 0 && now.Sub(e.lastFullReconcileAt[tag]) >= e.fullReconcileInterval)
 
-			var fallbackLive map[string]liveInboundUser
-			liveCount := -1
-
-			if !forceFull {
+			if !needLiveFetch {
 				var err error
 				liveCount, fallbackLive, err = e.queryLiveInboundUserCountLocked(ctx, tag)
 				if err != nil {
@@ -418,35 +419,39 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 				}
 				if liveCount != expectedLiveCount {
 					log.Printf("xray inbound %q: live user count drift detected (live=%d, expected=%d); reconciling state", tag, liveCount, expectedLiveCount)
-					forceFull = true
+					needLiveFetch = true
 					anyInboundDrifted = true
 				}
 			}
+		} else if e.dirtyInbounds[tag] || e.liveUsers[tag] == nil {
+			needLiveFetch = true
+		}
 
-			if forceFull {
-				if fallbackLive != nil {
-					e.liveUsers[tag] = fallbackLive
-				} else {
-					live, err := e.fetchLiveUsersLocked(ctx, tag)
-					if err != nil {
-						return fmt.Errorf("xray fetch live users for %q during reconcile: %w", tag, err)
-					}
-					e.liveUsers[tag] = live
-					liveCount = len(live)
+		if needLiveFetch {
+			if fallbackLive != nil {
+				e.liveUsers[tag] = fallbackLive
+				liveCount = len(fallbackLive)
+			} else {
+				live, err := e.fetchLiveUsersLocked(ctx, tag)
+				if err != nil {
+					return fmt.Errorf("xray fetch live users for %q during reconcile: %w", tag, err)
 				}
-				if liveCount == 0 && expectedLiveCount > 0 {
-					anyInboundDrifted = true
-					if !e.egressAccountsTraffic() && !metricsReconciled {
-						if rawStats, err := e.runAPI(ctx, "statsquery", "-pattern", "user>>>"); err == nil {
-							if currentStats, parseErr := ParseStatsJSON(rawStats); parseErr == nil {
-								e.tracker.ResetOnRestart(currentStats)
-								metricsReconciled = true
-							}
+				e.liveUsers[tag] = live
+				liveCount = len(live)
+			}
+			if liveCount == 0 && expectedLiveCount > 0 {
+				anyInboundDrifted = true
+				if !e.egressAccountsTraffic() && !metricsReconciled {
+					if rawStats, err := e.runAPI(ctx, "statsquery", "-pattern", "user>>>"); err == nil {
+						if currentStats, parseErr := ParseStatsJSON(rawStats); parseErr == nil {
+							e.tracker.ResetOnRestart(currentStats)
+							metricsReconciled = true
 						}
 					}
 				}
-				e.synced[tag] = false
 			}
+			e.synced[tag] = false
+			e.dirtyInbounds[tag] = true
 		}
 
 		plan := inboundSyncPlan{
@@ -476,18 +481,37 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 				sort.Strings(plan.egressRemoveEmails)
 			}
 
+			var changedEmails map[string]bool
+			if len(old) > 0 {
+				removed, _ := core.UserChanges(old, next)
+				if len(removed) > 0 {
+					changedEmails = make(map[string]bool, len(removed))
+					for _, u := range removed {
+						if em := e.userEmailLocked(tag, u); em != "" {
+							changedEmails[em] = true
+						}
+					}
+				}
+			}
+
 			flowMismatchCount := 0
 			for _, em := range desiredOrder {
 				u := desiredByEmail[em]
 				existing, exists := live[em]
 				if !exists {
 					plan.toAddUsers = append(plan.toAddUsers, u)
-				} else if meta.Protocol == "vless" && existing.HasAccount && existing.Flow != meta.Flow {
-					// Reconcile existing live VLESS user whose active flow differs from
-					// the desired inbound flow (e.g. healing a prior flow="" sync).
-					plan.toRemoveEmails = append(plan.toRemoveEmails, em)
-					plan.toAddUsers = append(plan.toAddUsers, u)
-					flowMismatchCount++
+				} else {
+					flowMismatch := meta.Protocol == "vless" && existing.HasAccount && existing.Flow != meta.Flow
+					credMismatch := changedEmails[em] || liveUserCredentialMismatch(meta, existing, u)
+					if flowMismatch || credMismatch {
+						// Reconcile existing live user whose active flow or credentials differ
+						// from the desired inbound state (e.g. rotated password or healed flow).
+						plan.toRemoveEmails = append(plan.toRemoveEmails, em)
+						plan.toAddUsers = append(plan.toAddUsers, u)
+						if flowMismatch {
+							flowMismatchCount++
+						}
+					}
 				}
 				if perUserEgress {
 					if _, hasRule := e.egressUsers[em]; !hasRule {
