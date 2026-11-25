@@ -104,6 +104,8 @@ func (c *Client) matchesInbound(tag string) bool {
 		return tag == "mieru-in"
 	case "anytls":
 		return tag == "anytls-in"
+	case "ssh", "ssh-tunnel":
+		return tag == "ssh-in"
 	default:
 		return strings.Contains(strings.ToLower(tag), strings.ToLower(c.NodeType))
 	}

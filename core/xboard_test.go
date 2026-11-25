@@ -343,3 +343,63 @@ func TestBuildSingleNodeIR_VLESSFlowWithEncryptionAndNetworks(t *testing.T) {
 		t.Fatalf("case 3: Flow = %q, want empty for xhttp", ir3.Inbounds[0].Flow)
 	}
 }
+
+func TestBuildSingleNodeAndTopologyIR_SSH(t *testing.T) {
+	tmpDir := t.TempDir()
+	outPath := filepath.Join(tmpDir, "ssh.json")
+	cfg := panelapi.NodeConfig{
+		Protocol:   "ssh",
+		ListenIP:   "198.51.100.10",
+		ServerPort: 2222,
+		HostKey:    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestDummyHostKeyPlaceholder000000000000000",
+	}
+	ir, err := BuildSingleNodeIR(cfg, XboardGenerateOptions{Out: outPath})
+	if err != nil {
+		t.Fatalf("BuildSingleNodeIR ssh: %v", err)
+	}
+	in := ir.Inbounds[0]
+	if in.Protocol != "ssh" || in.Tag != "ssh-in" || in.Listen != "198.51.100.10" || in.Port != 2222 {
+		t.Fatalf("unexpected ssh inbound: %+v", in)
+	}
+	wantKeyPath := filepath.Join(tmpDir, "ssh_host_ed25519_key")
+	if in.SSH == nil || in.SSH.HostKeyPath != wantKeyPath {
+		t.Fatalf("expected SSH.HostKeyPath %q, got %+v", wantKeyPath, in.SSH)
+	}
+
+	topo := panelapi.Topology{
+		Nodes: []panelapi.NodeSpec{
+			{
+				NodeID:   "101",
+				NodeType: "ssh",
+				Listen:   "198.51.100.10",
+				Outbound: panelapi.OutboundSpec{
+					Type:       "socks5",
+					Server:     "127.0.0.1",
+					ServerPort: 10801,
+				},
+			},
+		},
+	}
+	if err := ValidateTopologyCapabilities(topo, BuildCapabilities{BuildID: "vless-only", VLESSInbound: true}); err == nil {
+		t.Fatal("expected ValidateTopologyCapabilities to reject ssh on vless-only build")
+	}
+	if err := ValidateTopologyCapabilities(topo, BuildCapabilities{BuildID: "native-ssh", SSHInbound: true, DirectOutbound: true}); err != nil {
+		t.Fatalf("ValidateTopologyCapabilities ssh: %v", err)
+	}
+
+	topoIR, err := BuildTopologyConfigIR(topo, map[string]panelapi.NodeConfig{
+		"ssh:101": {Protocol: "ssh", ServerPort: 2222},
+	}, outPath, "", "/etc/mini-agent-shell/ssh_host_ed25519_key")
+	if err != nil {
+		t.Fatalf("BuildTopologyConfigIR ssh: %v", err)
+	}
+	if len(topoIR.Inbounds) != 1 || topoIR.Inbounds[0].Tag != "ssh-101-in" || topoIR.Inbounds[0].Listen != "198.51.100.10" {
+		t.Fatalf("unexpected topo ssh inbound: %+v", topoIR.Inbounds)
+	}
+	if topoIR.Inbounds[0].SSH == nil || topoIR.Inbounds[0].SSH.HostKeyPath != "/etc/mini-agent-shell/ssh_host_ed25519_key" {
+		t.Fatalf("unexpected topo ssh host key path: %+v", topoIR.Inbounds[0].SSH)
+	}
+	if len(topoIR.Outbounds) != 3 || topoIR.Outbounds[2].Protocol != "socks5" || topoIR.Outbounds[2].Port != 10801 {
+		t.Fatalf("unexpected topo outbounds: %+v", topoIR.Outbounds)
+	}
+}

@@ -77,6 +77,7 @@ type XboardGenerateOptions struct {
 	HY2NodeID       string
 	MieruNodeID     string
 	AnyTLSNodeID    string
+	SSHNodeID       string
 	Out             string
 	NodeTypeOutPath string
 	CertPath        string
@@ -93,6 +94,8 @@ func NormalizeNodeMode(v string) string {
 		return "mieru"
 	case "anytls":
 		return "anytls"
+	case "ssh", "ssh-tunnel":
+		return "ssh"
 	case "both", "dual", "all":
 		return "both"
 	default:
@@ -118,6 +121,7 @@ type BuildCapabilities struct {
 	Hysteria2Inbound    bool   `json:"hysteria2_inbound"`
 	MieruInbound        bool   `json:"mieru_inbound"`
 	AnyTLSInbound       bool   `json:"anytls_inbound"`
+	SSHInbound          bool   `json:"ssh_inbound"`
 	ShadowsocksOutbound bool   `json:"shadowsocks_outbound"`
 	DirectOutbound      bool   `json:"direct_outbound"`
 	UserRateLimit       bool   `json:"user_rate_limit"`
@@ -141,6 +145,10 @@ func ValidateTopologyCapabilities(topology panelapi.Topology, caps BuildCapabili
 		case "anytls":
 			if !caps.AnyTLSInbound {
 				return fmt.Errorf("adapter %q does not support anytls inbound", caps.BuildID)
+			}
+		case "ssh":
+			if !caps.SSHInbound {
+				return fmt.Errorf("adapter %q does not support ssh inbound", caps.BuildID)
 			}
 		}
 		if strings.EqualFold(node.Outbound.Type, "shadowsocks") || strings.EqualFold(node.Outbound.Type, "ss") {

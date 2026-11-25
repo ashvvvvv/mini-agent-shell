@@ -116,6 +116,8 @@ func ValidateNodeProtocol(node panelapi.NodeSpec, cfg panelapi.NodeConfig) error
 			return "mieru"
 		case "anytls":
 			return "anytls"
+		case "ssh", "ssh-tunnel":
+			return "ssh"
 		default:
 			return strings.ToLower(strings.TrimSpace(p))
 		}
@@ -140,6 +142,8 @@ func InboundIRFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions
 		return mieruInboundIR(cfg)
 	case "anytls":
 		return anytlsInboundIR(cfg, opts)
+	case "ssh", "ssh-tunnel":
+		return sshInboundIR(cfg, opts)
 	default:
 		return InboundIR{}, fmt.Errorf("unsupported node protocol %q", cfg.Protocol)
 	}
@@ -411,6 +415,29 @@ func anytlsInboundIR(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (Inbou
 	return inb, nil
 }
 
+func sshInboundIR(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (InboundIR, error) {
+	if cfg.ServerPort <= 0 || cfg.ServerPort > 65535 {
+		return InboundIR{}, fmt.Errorf("ssh server_port is missing")
+	}
+	hostKeyPath := strings.TrimSpace(opts.KeyPath)
+	if hostKeyPath == "" && strings.TrimSpace(opts.Out) != "" {
+		outDir := filepath.Dir(opts.Out)
+		if outDir == "" {
+			outDir = "."
+		}
+		hostKeyPath = filepath.Join(outDir, "ssh_host_ed25519_key")
+	}
+	return InboundIR{
+		Tag:      "ssh-in",
+		Protocol: "ssh",
+		Listen:   DefaultListen(cfg.ListenIP),
+		Port:     cfg.ServerPort,
+		SSH: &SSHIR{
+			HostKeyPath: hostKeyPath,
+		},
+	}, nil
+}
+
 // OutboundIRFromNodeSpec translates a topology node's Shadowsocks outbound spec into OutboundIR.
 func OutboundIRFromNodeSpec(node panelapi.NodeSpec) OutboundIR {
 	return OutboundIR{
@@ -422,6 +449,18 @@ func OutboundIRFromNodeSpec(node panelapi.NodeSpec) OutboundIR {
 		Password:   node.Outbound.Password,
 		Plugin:     node.Outbound.Plugin,
 		PluginOpts: node.Outbound.PluginOpts,
+	}
+}
+
+// Socks5OutboundIRFromNodeSpec translates a topology node's SOCKS5 outbound spec into OutboundIR.
+func Socks5OutboundIRFromNodeSpec(node panelapi.NodeSpec) OutboundIR {
+	return OutboundIR{
+		Tag:      node.OutboundTag(),
+		Protocol: "socks5",
+		Server:   strings.TrimSpace(node.Outbound.Server),
+		Port:     node.Outbound.ServerPort,
+		Username: node.Outbound.Username,
+		Password: node.Outbound.Password,
 	}
 }
 
@@ -480,6 +519,9 @@ func BuildTopologyConfigIR(topology panelapi.Topology, nodeConfigs map[string]pa
 			return ConfigIR{}, fmt.Errorf("build node %s inbound: %w", node.Key(), err)
 		}
 		inbound.Tag = node.InboundTag()
+		if strings.TrimSpace(node.Listen) != "" {
+			inbound.Listen = strings.TrimSpace(node.Listen)
+		}
 		inbounds = append(inbounds, inbound)
 
 		outTag := node.OutboundTag()
@@ -488,6 +530,8 @@ func BuildTopologyConfigIR(topology panelapi.Topology, nodeConfigs map[string]pa
 			outTag = "direct"
 		case "shadowsocks", "ss":
 			outbounds = append(outbounds, OutboundIRFromNodeSpec(node))
+		case "socks5", "socks":
+			outbounds = append(outbounds, Socks5OutboundIRFromNodeSpec(node))
 		}
 		routes = append(routes, RouteRuleIR{
 			InboundTag:  node.InboundTag(),
@@ -594,8 +638,22 @@ func FetchXboardConfigIR(ctx context.Context, opts XboardGenerateOptions) (strin
 			return "", ConfigIR{}, err
 		}
 		inbounds = append(inbounds, inbound)
+	case "ssh":
+		id := firstNonEmpty(opts.SSHNodeID, opts.PanelNodeID)
+		if id == "" {
+			return "", ConfigIR{}, fmt.Errorf("ssh mode requires --panel-node-id or --ssh-node-id")
+		}
+		cfg, err := panelapi.NewClient(opts.PanelURL, opts.PanelToken, id, "ssh").FetchNodeConfig(ctx)
+		if err != nil {
+			return "", ConfigIR{}, err
+		}
+		inbound, err := InboundIRFromNodeConfig(cfg, opts)
+		if err != nil {
+			return "", ConfigIR{}, err
+		}
+		inbounds = append(inbounds, inbound)
 	default:
-		return "", ConfigIR{}, fmt.Errorf("--node-mode must be vless, hy2, both, mieru, or anytls")
+		return "", ConfigIR{}, fmt.Errorf("--node-mode must be vless, hy2, both, mieru, anytls, or ssh")
 	}
 	return mode, BuildConfigIRFromInbounds(inbounds), nil
 }

@@ -36,6 +36,14 @@ type InboundIR struct {
 
 	// Mieru fields
 	Mieru *MieruIR `json:"mieru,omitempty"`
+
+	// SSH fields
+	SSH *SSHIR `json:"ssh,omitempty"`
+}
+
+// SSHIR holds normalized SSH tunnel server inbound parameters.
+type SSHIR struct {
+	HostKeyPath string `json:"host_key_path,omitempty"`
 }
 
 // MieruPortBindingIR represents one Mieru port or port-range listener binding.
@@ -75,12 +83,13 @@ type TLSIR struct {
 	KeyPath    string   `json:"key_path"`
 }
 
-// OutboundIR describes a normalized outbound ("direct", "block", or "shadowsocks").
+// OutboundIR describes a normalized outbound ("direct", "block", "shadowsocks", or "socks5").
 type OutboundIR struct {
 	Tag        string `json:"tag"`
 	Protocol   string `json:"protocol"`
 	Server     string `json:"server,omitempty"`
 	Port       int    `json:"port,omitempty"`
+	Username   string `json:"username,omitempty"`
 	Method     string `json:"method,omitempty"`
 	Password   string `json:"password,omitempty"`
 	Plugin     string `json:"plugin,omitempty"`

@@ -19,6 +19,7 @@ type NodeSpec struct {
 	NodeID   string       `json:"node_id"`
 	NodeType string       `json:"node_type"`
 	Tag      string       `json:"tag,omitempty"`
+	Listen   string       `json:"listen,omitempty"`
 	Outbound OutboundSpec `json:"outbound"`
 }
 
@@ -26,6 +27,7 @@ type OutboundSpec struct {
 	Type       string `json:"type"`
 	Server     string `json:"server,omitempty"`
 	ServerPort int    `json:"server_port,omitempty"`
+	Username   string `json:"username,omitempty"`
 	Method     string `json:"method,omitempty"`
 	Password   string `json:"password,omitempty"`
 	Plugin     string `json:"plugin,omitempty"`
@@ -57,6 +59,8 @@ func normalizeNodeType(nodeType string) string {
 		return "mieru"
 	case "anytls":
 		return "anytls"
+	case "ssh", "ssh-tunnel":
+		return "ssh"
 	default:
 		return strings.ToLower(strings.TrimSpace(nodeType))
 	}
@@ -118,7 +122,7 @@ func (t Topology) Validate() error {
 			return fmt.Errorf("nodes[%d]: %w", i, err)
 		}
 		switch normalizeNodeType(node.NodeType) {
-		case "vless", "hysteria", "mieru", "anytls":
+		case "vless", "hysteria", "mieru", "anytls", "ssh":
 		default:
 			return fmt.Errorf("nodes[%d].node_type %q is unsupported", i, node.NodeType)
 		}
@@ -140,6 +144,10 @@ func (t Topology) Validate() error {
 			if node.Outbound.Server == "" || node.Outbound.ServerPort <= 0 || node.Outbound.ServerPort > 65535 || node.Outbound.Method == "" || node.Outbound.Password == "" {
 				return fmt.Errorf("nodes[%d] shadowsocks outbound requires server, valid server_port, method and password", i)
 			}
+		case "socks5", "socks":
+			if strings.TrimSpace(node.Outbound.Server) == "" || node.Outbound.ServerPort <= 0 || node.Outbound.ServerPort > 65535 {
+				return fmt.Errorf("nodes[%d] socks5 outbound requires server and valid server_port", i)
+			}
 		default:
 			return fmt.Errorf("nodes[%d] outbound type %q is unsupported", i, node.Outbound.Type)
 		}
@@ -155,6 +163,8 @@ func (n NodeSpec) PanelNodeType() string {
 		return "mieru"
 	case "anytls":
 		return "anytls"
+	case "ssh":
+		return "ssh"
 	default:
 		return "vless"
 	}

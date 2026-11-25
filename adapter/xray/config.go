@@ -274,6 +274,29 @@ func marshalOutboundsIR(outbounds []core.OutboundIR, finalTag string) ([]map[str
 					},
 				},
 			})
+		case "socks5", "socks":
+			if ob.Server == "" || ob.Port <= 0 {
+				return nil, fmt.Errorf("socks5 outbound %q requires server and port", ob.Tag)
+			}
+			srv := map[string]any{
+				"address": ob.Server,
+				"port":    ob.Port,
+			}
+			if ob.Username != "" || ob.Password != "" {
+				srv["users"] = []map[string]any{
+					{
+						"user": ob.Username,
+						"pass": ob.Password,
+					},
+				}
+			}
+			out = append(out, map[string]any{
+				"tag":      ob.Tag,
+				"protocol": "socks",
+				"settings": map[string]any{
+					"servers": []map[string]any{srv},
+				},
+			})
 		default:
 			return nil, fmt.Errorf("unsupported xray outbound protocol %q", ob.Protocol)
 		}

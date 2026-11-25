@@ -23,6 +23,7 @@ import (
 	_ "mini-agent-shell/adapter/hysteria"
 	_ "mini-agent-shell/adapter/mita"
 	_ "mini-agent-shell/adapter/singbox"
+	_ "mini-agent-shell/adapter/ssh"
 	_ "mini-agent-shell/adapter/xray"
 	"mini-agent-shell/core"
 	"mini-agent-shell/egress"
@@ -317,11 +318,12 @@ func runXboardGenerateConfig(args []string) int {
 	fs.StringVar(&opts.PanelToken, "panel-token", "", "Panel API node token")
 	fs.StringVar(&opts.PanelNodeID, "panel-node-id", "", "Panel API node id for single-node mode")
 	fs.StringVar(&opts.PanelNodeType, "panel-node-type", "", "deprecated; use --node-mode")
-	fs.StringVar(&opts.NodeMode, "node-mode", "", "node mode: mieru, vless, hy2, both, anytls (default follows --core)")
+	fs.StringVar(&opts.NodeMode, "node-mode", "", "node mode: mieru, vless, hy2, both, anytls, ssh (default follows --core)")
 	fs.StringVar(&opts.VLESSNodeID, "vless-node-id", "", "VLESS node id; default uses --panel-node-id")
 	fs.StringVar(&opts.HY2NodeID, "hy2-node-id", "", "HY2 node id; default uses --panel-node-id")
 	fs.StringVar(&opts.MieruNodeID, "mieru-node-id", "", "Mieru node id; default uses --panel-node-id")
 	fs.StringVar(&opts.AnyTLSNodeID, "anytls-node-id", "", "AnyTLS node id; default uses --panel-node-id")
+	fs.StringVar(&opts.SSHNodeID, "ssh-node-id", "", "SSH node id; default uses --panel-node-id")
 	fs.StringVar(&opts.Out, "out", "config.generated.json", "output core config path")
 	fs.StringVar(&opts.NodeTypeOutPath, "node-type-out", "", "optional file to write selected node mode")
 	fs.StringVar(&opts.CertPath, "cert", "", "TLS certificate path; default is cert.pem next to --out")
@@ -368,7 +370,7 @@ func main() {
 		}
 	}
 
-	coreName := flag.String("core", "mita", "external official binary adapter name (e.g. mita, xray, singbox, hysteria)")
+	coreName := flag.String("core", "mita", "external/native adapter name (e.g. mita, xray, singbox, hysteria, ssh)")
 	coreBin := flag.String("core-bin", "", "path to existing official binary on the host; empty uses adapter default (e.g. mita, xray, sing-box, hysteria)")
 	coreAPI := flag.String("core-api", "", "optional external core control API address (e.g. 127.0.0.1:10085 for xray, 127.0.0.1:9999 for hysteria)")
 	execStart := flag.String("exec-start", "", "optional command to start the external binary if not managed by systemd")

@@ -280,6 +280,11 @@ func marshalOutboundsIR(outbounds []core.OutboundIR) ([]map[string]any, error) {
 				item["plugin_opts"] = ob.PluginOpts
 			}
 			out = append(out, item)
+		case "socks5", "socks":
+			if ob.Server == "" || ob.Port <= 0 {
+				return nil, fmt.Errorf("socks5 outbound %q requires server and port", ob.Tag)
+			}
+			out = append(out, buildSocksOutbound(ob.Tag, ob.Server, ob.Port, ob.Username, ob.Password))
 		default:
 			return nil, fmt.Errorf("unsupported sing-box outbound protocol %q", ob.Protocol)
 		}

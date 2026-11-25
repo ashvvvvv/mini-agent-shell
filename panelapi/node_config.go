@@ -98,6 +98,7 @@ type NodeConfig struct {
 	Multiplexing          string             `json:"multiplexing,omitempty"`
 	TrafficPattern        string             `json:"traffic_pattern,omitempty"`
 	PaddingScheme         any                `json:"padding_scheme,omitempty"`
+	HostKey               string             `json:"host_key,omitempty"`
 	ProtocolSettings      map[string]any     `json:"protocol_settings,omitempty"`
 	BaseConfig            BaseConfig         `json:"base_config,omitempty"`
 }
@@ -361,6 +362,9 @@ func (c *Client) FetchNodeConfig(ctx context.Context) (NodeConfig, error) {
 	if err != nil {
 		return NodeConfig{}, err
 	}
+	if strings.TrimSpace(cfg.Protocol) == "" && strings.TrimSpace(c.NodeType) != "" {
+		cfg.Protocol = strings.TrimSpace(c.NodeType)
+	}
 	return cfg, nil
 }
 
@@ -407,7 +411,7 @@ func decodeNodeConfig(raw json.RawMessage) (NodeConfig, error) {
 
 func ProbeNodeConfig(ctx context.Context, baseURL, token, nodeID string) (string, NodeConfig, error) {
 	var lastErr error
-	for _, nodeType := range []string{"vless", "hysteria2", "hysteria", "mieru", "anytls"} {
+	for _, nodeType := range []string{"vless", "hysteria2", "hysteria", "mieru", "anytls", "ssh"} {
 		cfg, err := NewClient(baseURL, token, nodeID, nodeType).FetchNodeConfig(ctx)
 		if err == nil {
 			return nodeType, cfg, nil

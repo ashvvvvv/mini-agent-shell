@@ -83,7 +83,7 @@ Download / Build Options:
 
 Service & Sidecar Options:
   --service-name <name>         systemd unit name without .service (default: mini-agent-shell-<core>)
-  --core <name>                 xray | singbox | hysteria | mita (default: xray)
+  --core <name>                 xray | singbox | hysteria | mita | ssh (default: xray)
   --core-bin <path>             Path to official core binary on host (optional)
   --core-api <addr>             Core control API address (e.g. 127.0.0.1:10085 for xray)
   --config <path>               Base core config path (e.g. /etc/sing-box/config.json)
@@ -94,7 +94,7 @@ Service & Sidecar Options:
   --panel-url <url>             Xboard / UniProxy panel URL
   --panel-token <token>         Panel node token (stored in 0600 env file, never in unit file)
   --panel-node-id <id>          Panel node ID (single-node mode)
-  --panel-node-type <type>      Panel node type (e.g. vless, vmess, trojan, hysteria, anytls, mieru)
+  --panel-node-type <type>      Panel node type (e.g. vless, vmess, trojan, hysteria, anytls, mieru, ssh)
   --panel-hy2-node-id <id>      Optional secondary HY2 node ID (dual-node mode)
   --panel-hy2-node-type <type>  Optional secondary HY2 node type
   --panel-every <dur>           Sync interval (default: 60s)
@@ -137,7 +137,8 @@ normalize_core() {
     singbox|sing-box|sb) echo "singbox" ;;
     hysteria|hysteria2|hy2) echo "hysteria" ;;
     mita|mieru) echo "mita" ;;
-    *) die "Unsupported --core value: $1 (choose: xray, singbox, hysteria, mita)" ;;
+    ssh|ssh-tunnel) echo "ssh" ;;
+    *) die "Unsupported --core value: $1 (choose: xray, singbox, hysteria, mita, ssh)" ;;
   esac
 }
 
@@ -269,6 +270,9 @@ install_service() {
   if [ "$CORE" = "singbox" ]; then
     local sb_cfg="${CONFIG_PATH:-/etc/sing-box/config.json}"
     rw_paths+=("$(dirname "$sb_cfg")")
+  elif [ "$CORE" = "ssh" ]; then
+    local ssh_cfg="${CONFIG_PATH:-${CONFIG_DIR}/ssh.json}"
+    rw_paths+=("$(dirname "$ssh_cfg")")
   elif [ "$CORE" = "hysteria" ] && [ -n "$EXEC_START" ] && [ -n "$CONFIG_PATH" ]; then
     rw_paths+=("$(dirname "$CONFIG_PATH")")
   fi
