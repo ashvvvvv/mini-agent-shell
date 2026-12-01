@@ -1,5 +1,5 @@
 #!/bin/bash
-# 纯 Go 标准库构建脚本（零第三方依赖、零代理内核源码依赖）
+# 构建脚本（仅依赖 Go 标准库与 golang.org/x/crypto，不内嵌代理内核）
 # 用法：./scripts/build.sh            构建当前平台二进制
 #       ./scripts/build.sh linux      交叉编译 linux/amd64 与 linux/arm64 生产二进制
 set -euo pipefail
@@ -12,7 +12,7 @@ fi
 TARGET="${1:-local}"
 
 build_local() {
-    echo "==> 构建 mini-agent-shell（纯标准库外置伴生壳）"
+    echo "==> 构建 mini-agent-shell"
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o mini-agent-shell ./cmd/mini-agent-shell
     ./mini-agent-shell adapters
     ./mini-agent-shell capabilities -core mita

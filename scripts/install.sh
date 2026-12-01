@@ -209,7 +209,7 @@ build_from_source() {
   mkdir -p "${tmpdir}/src"
   tar -xzf "${tmpdir}/src.tar.gz" -C "${tmpdir}/src" --strip-components=1
 
-  log "Building pure-stdlib binary from source..."
+  log "Building binary from source..."
   (
     cd "${tmpdir}/src"
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${tmpdir}/mini-agent-shell" ./cmd/mini-agent-shell

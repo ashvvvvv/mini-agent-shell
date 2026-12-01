@@ -24,9 +24,9 @@ jobs:
       - name: Test with Race Detector
         run: go test -race -count=1 -v ./...
 
-      - name: Verify Pure Stdlib and Zero net/http
+      - name: Verify Minimal Deps and Zero net/http
         run: |
-          ext_deps="$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./cmd/mini-agent-shell | grep -v '^mini-agent-shell' || true)"
+          ext_deps="$(go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' -deps ./cmd/mini-agent-shell | grep -Ev '^(mini-agent-shell|golang\.org/x/(crypto|sys))(/|$)' || true)"
           if [ -n "$ext_deps" ]; then
             echo "Forbidden external dependencies found: $ext_deps"
             exit 1
