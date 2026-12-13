@@ -114,6 +114,11 @@ func (t Topology) Validate() error {
 	if len(t.Nodes) == 0 {
 		return fmt.Errorf("topology contains no nodes")
 	}
+	return t.ValidateAllowEmpty()
+}
+
+// ValidateAllowEmpty also accepts a drained V2 deployment.
+func (t Topology) ValidateAllowEmpty() error {
 	seenKeys := make(map[string]struct{}, len(t.Nodes))
 	seenTags := make(map[string]struct{}, len(t.Nodes))
 	seenOutboundTags := make(map[string]struct{}, len(t.Nodes))

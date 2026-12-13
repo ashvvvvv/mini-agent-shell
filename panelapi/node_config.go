@@ -48,6 +48,7 @@ type ECHConfig struct {
 }
 
 type TLSSettings struct {
+	ShortIDs      []string  `json:"short_ids,omitempty"`
 	ServerName    string    `json:"server_name,omitempty"`
 	Dest          string    `json:"dest,omitempty"`
 	ServerPort    StringInt `json:"server_port,omitempty"`
@@ -68,6 +69,8 @@ type EncryptionSettings struct {
 }
 
 type NodeConfig struct {
+	HostPrivateKey        string             `json:"host_private_key_ed25519,omitempty"`
+	PortBindings          []MieruPortBinding `json:"port_bindings,omitempty"`
 	Protocol              string             `json:"protocol,omitempty"`
 	ListenIP              string             `json:"listen_ip,omitempty"`
 	ServerPort            int                `json:"server_port,omitempty"`

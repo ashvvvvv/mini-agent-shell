@@ -3,6 +3,7 @@ package ssh
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -33,10 +34,11 @@ type Config struct {
 
 // InboundConfig describes one SSH tunnel listener and its per-inbound upstream target.
 type InboundConfig struct {
-	Tag      string `json:"tag"`
-	Listen   string `json:"listen"`
-	Port     int    `json:"port"`
-	Upstream string `json:"upstream,omitempty"`
+	HostPrivateKey string `json:"host_private_key_ed25519,omitempty"`
+	Tag            string `json:"tag"`
+	Listen         string `json:"listen"`
+	Port           int    `json:"port"`
+	Upstream       string `json:"upstream,omitempty"`
 }
 
 // MarshalConfigIR renders a core-agnostic ConfigIR into the `-core ssh` JSON configuration.
@@ -114,7 +116,16 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 			}
 		}
 
-		inbounds = append(inbounds, InboundConfig{
+		var key string
+		if in.SSH != nil {
+			key = in.SSH.HostPrivateKey
+			if key != "" {
+				if _, err := parseHostPrivateKey(key); err != nil {
+					return nil, err
+				}
+			}
+		}
+		inbounds = append(inbounds, InboundConfig{HostPrivateKey: key,
 			Tag:      tag,
 			Listen:   listen,
 			Port:     in.Port,
@@ -294,4 +305,45 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func parseHostPrivateKey(raw string) (gossh.Signer, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "-----BEGIN ") {
+		key, err := gossh.ParsePrivateKey([]byte(s))
+		if err != nil || key.PublicKey().Type() != gossh.KeyAlgoED25519 {
+			return nil, fmt.Errorf("invalid Ed25519 host key")
+		}
+		return key, nil
+	}
+	seed, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		seed, err = base64.RawStdEncoding.DecodeString(s)
+	}
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("invalid Ed25519 seed")
+	}
+	return gossh.NewSignerFromKey(ed25519.NewKeyFromSeed(seed))
+}
+
+type ExportedHostKey struct {
+	PublicKeyAuthorized string `json:"public_key_authorized"`
+	FingerprintSHA256   string `json:"fingerprint_sha256"`
+	PrivateKeyPEM       string `json:"private_key_pem,omitempty"`
+}
+
+func ExportHostKey(keyPath string) (ExportedHostKey, error) {
+	b, err := os.ReadFile(keyPath)
+	if err != nil {
+		return ExportedHostKey{}, err
+	}
+	key, err := parseHostPrivateKey(string(b))
+	if err != nil {
+		return ExportedHostKey{}, err
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(b)), "-----BEGIN ") {
+		return ExportedHostKey{}, fmt.Errorf("expected PEM host key file")
+	}
+	pub := key.PublicKey()
+	return ExportedHostKey{PublicKeyAuthorized: strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pub))), FingerprintSHA256: gossh.FingerprintSHA256(pub), PrivateKeyPEM: string(b)}, nil
 }

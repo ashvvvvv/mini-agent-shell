@@ -298,3 +298,34 @@ func TestMarshalMitaConfigIR(t *testing.T) {
 		t.Fatalf("expected 2 portBindings, got %#v", m["portBindings"])
 	}
 }
+
+func TestMitaPollBeforeStopAndReset(t *testing.T) {
+	runner := &fakeMitaRunner{statusOutput: "running", liveConfigJSON: `{"users":[]}`, metricsOutput: `{"users":{"1":{"UploadBytes":10}}}`}
+	hook := core.NewTrafficHook(core.NewUserManager(0))
+	e, err := NewEngineWithRunner(core.AttachOptions{EgressProxy: &core.EgressEndpoint{Host: "127.0.0.1", Port: 1080}}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	baseline := e.tracker.ExportBaseline()
+	e.tracker.Reset()
+	e.tracker.ImportBaseline(baseline)
+	baseline["1"] = [2]int64{}
+	if e.tracker.ExportBaseline()["1"][0] != 10 {
+		t.Fatal("baseline aliased caller map")
+	}
+	runner.metricsOutput = `{"users":{"1":{"UploadBytes":13}}}`
+	if err = e.ApplyUsersByInbound(map[string][]panelapi.User{"mieru-in": {{ID: 1, UUID: "one"}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	n := len(runner.calls)
+	if n < 3 || strings.Join(runner.calls[n-3], " ") != "get metrics" || runner.calls[n-2][0] != "stop" || runner.calls[n-1][0] != "start" {
+		t.Fatal(runner.calls)
+	}
+	if len(e.tracker.ExportBaseline()) != 0 || hook.SnapshotDelta()["mieru-in"]["1"][0] != 3 {
+		t.Fatal("lost final sample or stale baseline")
+	}
+}

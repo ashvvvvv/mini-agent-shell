@@ -711,8 +711,8 @@ func TestMarshalXrayConfigIRSingleAndTopology(t *testing.T) {
 			PrivateKey: "test-mlkem-private-key",
 		},
 		TLSSettings: panelapi.TLSSettings{
-			ServerName:  "www.microsoft.com",
-			Dest:        "www.microsoft.com",
+			ServerName:  "board.example.com",
+			Dest:        "board.example.com",
 			ServerPort:  panelapi.StringInt("443"),
 			PrivateKey:  "test-reality-priv",
 			ShortID:     "abcd1234",
@@ -765,7 +765,7 @@ func TestMarshalXrayConfigIRSingleAndTopology(t *testing.T) {
 		Outbounds: []core.OutboundIR{
 			{Tag: "direct", Protocol: "direct"},
 			{Tag: "block", Protocol: "block"},
-			{Tag: "ss-hop", Protocol: "shadowsocks", Server: "1.2.3.4", Port: 8388, Method: "2022-blake3-aes-128-gcm", Password: "secret"},
+			{Tag: "ss-hop", Protocol: "shadowsocks", Server: "198.51.100.14", Port: 8388, Method: "2022-blake3-aes-128-gcm", Password: "secret"},
 		},
 		Routes: []core.RouteRuleIR{
 			{InboundTag: "vless-in", OutboundTag: "ss-hop"},

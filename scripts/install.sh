@@ -8,19 +8,19 @@
 #   2) Attach to existing official Xray (single node, zero-patch Per-UUID passthrough):
 #      curl -fsSL https://raw.githubusercontent.com/ashvvvvv/mini-agent-shell/main/scripts/install.sh | sudo bash -s -- \
 #        --core xray --core-api 127.0.0.1:10085 \
-#        --panel-url https://panel.example.com --panel-token YOUR_TOKEN --panel-node-id 12 \
+#        --panel-url https://board.example.com --panel-token YOUR_TOKEN --panel-node-id 12 \
 #        --egress-user-passthrough
 #
 #   3) Attach to existing multi-node CF Xray via topology.json (no config overwrite):
 #      curl -fsSL https://raw.githubusercontent.com/ashvvvvv/mini-agent-shell/main/scripts/install.sh | sudo bash -s -- \
 #        --service-name mini-agent-shell-la --core xray --core-api 127.0.0.1:10085 \
 #        --topology /etc/mini-agent-shell/topology.json --topology-attach \
-#        --panel-url https://panel.example.com --panel-token YOUR_TOKEN
+#        --panel-url https://board.example.com --panel-token YOUR_TOKEN
 #
 #   4) Attach to existing official sing-box (VLESS / HY2 / AnyTLS):
 #      curl -fsSL https://raw.githubusercontent.com/ashvvvvv/mini-agent-shell/main/scripts/install.sh | sudo bash -s -- \
 #        --core singbox --config /etc/sing-box/config.json \
-#        --panel-url https://panel.example.com --panel-token YOUR_TOKEN --panel-node-id 21
+#        --panel-url https://board.example.com --panel-token YOUR_TOKEN --panel-node-id 21
 #
 #   5) Upgrade binary and restart running mini-agent-shell*.service units:
 #      curl -fsSL https://raw.githubusercontent.com/ashvvvvv/mini-agent-shell/main/scripts/install.sh | sudo bash -s -- --upgrade
@@ -48,6 +48,12 @@ EXEC_START=""
 INBOUND_TAG=""
 TOPOLOGY_PATH=""
 TOPOLOGY_ATTACH=0
+PANEL_V2=0
+AGENT_UID=""
+BOOTSTRAP_TOKEN=""
+STATE_DIR=""
+POLL_EVERY="10s"
+RING_RETENTION="72h"
 PANEL_URL=""
 PANEL_TOKEN=""
 PANEL_NODE_ID=""
@@ -87,11 +93,17 @@ Service & Sidecar Options:
   --core-bin <path>             Path to official core binary on host (optional)
   --core-api <addr>             Core control API address (e.g. 127.0.0.1:10085 for xray)
   --config <path>               Base core config path (e.g. /etc/sing-box/config.json)
-  --exec-start <cmd>            Optional managed start command (leave empty for systemd Attach mode)
+  --exec-start <cmd>            Override the managed core command (V2 generates it by default)
   --inbound-tag <tag>           Optional inbound tag filter/override
   --topology <path>             Path to multi-node topology.json
-  --topology-attach             Use -topology purely for Attach mapping without rewriting -config
-  --panel-url <url>             Xboard / UniProxy panel URL
+  --topology-attach             Use an existing core and base config for topology mapping
+  --panel-url <url>             Panel API base URL
+  --panel-v2                    Enable V2 control plane
+  --agent-uid <id>              V2 agent identity
+  --bootstrap-token <token>     V2 enrollment token, stored in the private environment file
+  --state-dir <path>            V2 state directory (default /var/lib/<service-name>)
+  --poll-every <dur>            Local sampling interval (default 10s)
+  --ring-retention <dur>        V2 acknowledged traffic retention (default 72h)
   --panel-token <token>         Panel node token (stored in 0600 env file, never in unit file)
   --panel-node-id <id>          Panel node ID (single-node mode)
   --panel-node-type <type>      Panel node type (e.g. vless, vmess, trojan, hysteria, anytls, mieru, ssh)
@@ -195,7 +207,7 @@ build_from_source() {
   if [ -x /usr/local/go/bin/go ] && ! check_cmd go; then
     export PATH="/usr/local/go/bin:${PATH}"
   fi
-  check_cmd go || die "Prebuilt release unavailable and 'go' is not installed. Install Go 1.22+ or publish a GitHub Release first."
+  check_cmd go || die "Prebuilt release unavailable and 'go' is not installed. Install Go 1.26+ or publish a GitHub Release first."
   check_cmd tar || die "'tar' is required for source builds."
 
   local ref="main"
@@ -238,10 +250,14 @@ install_service() {
   if [ -z "$PANEL_URL" ] && [ -z "$USERS_PATH" ]; then
     die "Missing panel/users config. Pass --panel-url + --panel-token (or --users), or use --binary-only."
   fi
-  if [ -n "$PANEL_URL" ] && [ -z "$PANEL_TOKEN" ]; then
+  if [ "$PANEL_V2" -eq 1 ]; then
+    [ -n "$PANEL_URL" ] && [ -n "$AGENT_UID" ] || die "--panel-v2 requires --panel-url and --agent-uid"
+    [ -n "$PANEL_TOKEN" ] || [ -n "$BOOTSTRAP_TOKEN" ] || die "V2 requires --panel-token or --bootstrap-token"
+    STATE_DIR="${STATE_DIR:-/var/lib/${SERVICE_NAME}}"
+  elif [ -n "$PANEL_URL" ] && [ -z "$PANEL_TOKEN" ]; then
     die "--panel-url requires --panel-token"
   fi
-  if [ -n "$PANEL_URL" ] && [ -z "$TOPOLOGY_PATH" ] && [ -z "$PANEL_NODE_ID" ]; then
+  if [ "$PANEL_V2" -eq 0 ] && [ -n "$PANEL_URL" ] && [ -z "$TOPOLOGY_PATH" ] && [ -z "$PANEL_NODE_ID" ]; then
     die "--panel-url requires either --panel-node-id or --topology"
   fi
 
@@ -253,6 +269,8 @@ install_service() {
     echo "# Generated by mini-agent-shell install.sh"
     if [ -n "$PANEL_TOKEN" ]; then
       printf 'PANEL_TOKEN=%s\n' "$PANEL_TOKEN"
+    elif [ "$PANEL_V2" -eq 1 ]; then
+      printf 'BOOTSTRAP_TOKEN=%s\n' "$BOOTSTRAP_TOKEN"
     fi
   } > "${env_file}.tmp"
   chmod 0600 "${env_file}.tmp"
@@ -267,7 +285,18 @@ install_service() {
   esac
 
   local rw_paths=()
-  if [ "$CORE" = "singbox" ]; then
+  if [ "$PANEL_V2" -eq 1 ]; then
+    mkdir -p "$STATE_DIR"
+    rw_paths+=("$STATE_DIR" "$CONFIG_DIR")
+    if [ "$TOPOLOGY_ATTACH" -eq 0 ] && [ -n "$CONFIG_PATH" ]; then
+      mkdir -p "$(dirname "$CONFIG_PATH")"
+      rw_paths+=("$(dirname "$CONFIG_PATH")")
+    fi
+    if [ "$CORE" = "ssh" ] && [ -z "$CONFIG_PATH" ]; then
+      CONFIG_PATH="${CONFIG_DIR}/ssh.json"
+    fi
+  fi
+  if [ "$CORE" = "singbox" ] && { [ "$PANEL_V2" -eq 0 ] || [ "$TOPOLOGY_ATTACH" -eq 1 ]; }; then
     local sb_cfg="${CONFIG_PATH:-/etc/sing-box/config.json}"
     rw_paths+=("$(dirname "$sb_cfg")")
   elif [ "$CORE" = "ssh" ]; then
@@ -293,7 +322,13 @@ install_service() {
   [ -n "$TOPOLOGY_PATH" ] && exec_cmd+=" -topology $(systemd_quote "$TOPOLOGY_PATH")"
   [ "$TOPOLOGY_ATTACH" -eq 1 ] && exec_cmd+=" -topology-attach"
   [ -n "$PANEL_URL" ] && exec_cmd+=" -panel-url $(systemd_quote "$PANEL_URL")"
-  [ -n "$PANEL_TOKEN" ] && exec_cmd+=" -panel-token \${PANEL_TOKEN}"
+  exec_cmd+=" -poll-every $(systemd_quote "$POLL_EVERY")"
+  if [ "$PANEL_V2" -eq 1 ]; then
+    exec_cmd+=" -panel-v2 -agent-uid $(systemd_quote "$AGENT_UID") -env-file $(systemd_quote "$env_file")"
+    exec_cmd+=" -state-dir $(systemd_quote "$STATE_DIR") -ring-retention $(systemd_quote "$RING_RETENTION")"
+  else
+    [ -n "$PANEL_TOKEN" ] && exec_cmd+=" -panel-token \${PANEL_TOKEN}"
+  fi
   [ -n "$PANEL_NODE_ID" ] && exec_cmd+=" -panel-node-id $(systemd_quote "$PANEL_NODE_ID")"
   [ -n "$PANEL_NODE_TYPE" ] && exec_cmd+=" -panel-node-type $(systemd_quote "$PANEL_NODE_TYPE")"
   [ -n "$PANEL_HY2_NODE_ID" ] && exec_cmd+=" -panel-hy2-node-id $(systemd_quote "$PANEL_HY2_NODE_ID")"
@@ -311,7 +346,7 @@ install_service() {
 
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
   local part_of_line=""
-  if [ "$CORE" = "xray" ] && [ -z "$EXEC_START" ]; then
+  if [ "$CORE" = "xray" ] && [ -z "$EXEC_START" ] && { [ "$PANEL_V2" -eq 0 ] || [ "$TOPOLOGY_ATTACH" -eq 1 ]; }; then
     part_of_line="PartOf=${after_unit}"
   fi
   {
@@ -335,7 +370,9 @@ RuntimeDirectory=${SERVICE_NAME}
 RuntimeDirectoryMode=0700
 UMask=0077
 Restart=on-failure
-RestartSec=5
+RestartSec=2
+RestartForceExitStatus=75
+KillMode=control-group
 LimitNOFILE=65535
 MemoryMax=64M
 NoNewPrivileges=true
@@ -439,6 +476,12 @@ while [ $# -gt 0 ]; do
     --inbound-tag) need_val "$@"; INBOUND_TAG="$2"; shift 2 ;;
     --topology) need_val "$@"; TOPOLOGY_PATH="$2"; shift 2 ;;
     --topology-attach) TOPOLOGY_ATTACH=1; shift ;;
+    --panel-v2) PANEL_V2=1; shift ;;
+    --agent-uid) need_val "$@"; AGENT_UID="$2"; shift 2 ;;
+    --bootstrap-token) need_val "$@"; BOOTSTRAP_TOKEN="$2"; shift 2 ;;
+    --state-dir) need_val "$@"; STATE_DIR="$2"; shift 2 ;;
+    --poll-every) need_val "$@"; POLL_EVERY="$2"; shift 2 ;;
+    --ring-retention) need_val "$@"; RING_RETENTION="$2"; shift 2 ;;
     --panel-url) need_val "$@"; PANEL_URL="$2"; shift 2 ;;
     --panel-token) need_val "$@"; PANEL_TOKEN="$2"; shift 2 ;;
     --panel-node-id) need_val "$@"; PANEL_NODE_ID="$2"; shift 2 ;;

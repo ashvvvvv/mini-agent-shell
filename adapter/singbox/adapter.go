@@ -144,7 +144,14 @@ func (e *Engine) Start() error {
 
 	byTag := make(map[string]inboundMeta, len(meta.Inbounds))
 	order := make([]string, 0, len(meta.Inbounds))
+	relays := make(map[string]bool, len(e.opts.LocalRelays))
+	for _, relay := range e.opts.LocalRelays {
+		relays[relay.Tag] = true
+	}
 	for _, in := range meta.Inbounds {
+		if relays[in.Tag] {
+			continue
+		}
 		byTag[in.Tag] = in
 		order = append(order, in.Tag)
 	}
@@ -181,8 +188,8 @@ func (e *Engine) Start() error {
 	e.inbounds = byTag
 	e.inboundOrder = order
 
-	// Optionally launch sing-box if managed via -exec-start.
-	if strings.TrimSpace(e.opts.ExecStart) != "" {
+	// A V2 candidate starts once with the complete user and egress configuration.
+	if e.opts.StartupContext == nil && e.opts.HasStartCommand() {
 		if err := e.launchExecStart(); err != nil {
 			return fmt.Errorf("launch sing-box via -exec-start: %w", err)
 		}
@@ -228,6 +235,9 @@ func (e *Engine) InboundTags() []string {
 }
 
 func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
+	return e.ApplyUsersByInboundContext(context.Background(), usersByInbound, oldByInbound)
+}
+func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -295,7 +305,7 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 		}
 	}
 
-	if err := e.writeCheckAndReload(context.Background(), cfg, e.managedCmd); err != nil {
+	if err := e.writeCheckAndReload(ctx, cfg, e.managedCmd); err != nil {
 		return err
 	}
 
@@ -377,6 +387,9 @@ func (e *Engine) writeCheckAndReload(ctx context.Context, cfg map[string]any, ma
 }
 
 func (e *Engine) triggerReload(ctx context.Context, managed *exec.Cmd) error {
+	if managed == nil && e.opts.StartupContext != nil && e.opts.HasStartCommand() {
+		return e.launchExecStart()
+	}
 	if managed != nil && managed.Process != nil {
 		if runtime.GOOS != "windows" {
 			if err := managed.Process.Signal(syscall.SIGHUP); err == nil {
@@ -391,13 +404,17 @@ func (e *Engine) triggerReload(ctx context.Context, managed *exec.Cmd) error {
 	return e.runner.ReloadExternal(ctx, e.bin, e.configPath)
 }
 
-func (e *Engine) launchExecStart() error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/C", e.opts.ExecStart)
-	} else {
-		cmd = exec.Command("sh", "-c", e.opts.ExecStart)
+func (e *Engine) ManagedPID() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.managedCmd != nil && e.managedCmd.Process != nil {
+		return e.managedCmd.Process.Pid
 	}
+	return 0
+}
+
+func (e *Engine) launchExecStart() error {
+	cmd := e.opts.StartCommand()
 	if err := cmd.Start(); err != nil {
 		return err
 	}

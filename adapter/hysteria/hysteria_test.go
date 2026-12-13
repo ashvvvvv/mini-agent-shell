@@ -222,7 +222,7 @@ trafficStats:
 	br := bufio.NewReader(conn)
 
 	sendAuth := func(authStr string) (bool, string) {
-		body := fmt.Sprintf(`{"addr":"1.2.3.4:5555","auth":%q,"tx":1000}`, authStr)
+		body := fmt.Sprintf(`{"addr":"198.51.100.14:5555","auth":%q,"tx":1000}`, authStr)
 		req := fmt.Sprintf("POST /auth HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n%s", authAddr, len(body), body)
 		if _, err := conn.Write([]byte(req)); err != nil {
 			t.Fatal(err)
@@ -261,13 +261,13 @@ trafficStats:
 	// C-01 NEGATIVE TESTS: numeric ID, display Name, wrong password, and cross-user spoof MUST ALL FAIL!
 	for _, badCred := range []string{
 		"",
-		"301",               // predictable numeric user ID!
-		"alice",             // display username!
-		"301:alice",         // ID + display username!
-		"alice:301",         // display username + numeric ID!
-		"alice:wrongpass",   // wrong secret!
-		"302:uuid-hy2-301",  // cross-user label mismatch!
-		"bob:uuid-hy2-301",  // cross-user label mismatch!
+		"301",              // predictable numeric user ID!
+		"alice",            // display username!
+		"301:alice",        // ID + display username!
+		"alice:301",        // display username + numeric ID!
+		"alice:wrongpass",  // wrong secret!
+		"302:uuid-hy2-301", // cross-user label mismatch!
+		"bob:uuid-hy2-301", // cross-user label mismatch!
 		"invalid-uuid",
 	} {
 		if ok, id := sendAuth(badCred); ok {
@@ -761,7 +761,7 @@ func TestMarshalHysteriaConfigIRAndSafeACLPreservingInjection(t *testing.T) {
 		"inline": []string{
 			"reject(10.0.0.0/8)",
 			"reject(192.168.0.0/16)",
-			"warp(suffix:openai.com)",
+			"warp(suffix:board.example.com)",
 			"direct(all)",
 		},
 	}
@@ -792,7 +792,7 @@ func TestMarshalHysteriaConfigIRAndSafeACLPreservingInjection(t *testing.T) {
 	wantACL := []string{
 		"reject(10.0.0.0/8)",
 		"reject(192.168.0.0/16)",
-		"warp(suffix:openai.com)",
+		"warp(suffix:board.example.com)",
 		egressOutboundName + "(all)",
 	}
 	if len(acl) != len(wantACL) {
@@ -1110,7 +1110,7 @@ trafficStats:
 			t.Fatal(err)
 		}
 		defer c.Close()
-		body := fmt.Sprintf(`{"addr":"1.2.3.4:5555","auth":%q,"tx":1000}`, cred)
+		body := fmt.Sprintf(`{"addr":"198.51.100.14:5555","auth":%q,"tx":1000}`, cred)
 		req := fmt.Sprintf("POST /auth HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", addr, len(body), body)
 		_, _ = c.Write([]byte(req))
 		br := bufio.NewReader(c)
@@ -1189,5 +1189,21 @@ trafficStats:
 	mock.mu.Unlock()
 	if totalKicks != 1 {
 		t.Fatalf("expected rotation kick to drain after 200 OK, got %d total kicks", totalKicks)
+	}
+}
+
+func TestAuthCallbackChecksInboundMembership(t *testing.T) {
+	m := core.NewUserManager(0)
+	if err := m.ApplyEngineByInbound(nil, map[string][]panelapi.User{"hy": {{ID: 1, UUID: "one"}}, "other": {{ID: 2, UUID: "two"}}}); err != nil {
+		t.Fatal(err)
+	}
+	s := authServer{hook: core.NewTrafficHook(m), inboundTag: "hy"}
+	for _, cred := range []string{"two", "label:two", "1"} {
+		if got := s.authenticate([]byte(fmt.Sprintf(`{"auth":%q}`, cred))); got != `{"ok":false}` {
+			t.Fatalf("foreign credential accepted: %s", got)
+		}
+	}
+	if got := s.authenticate([]byte(`{"auth":"one"}`)); got != `{"ok":true,"id":"1"}` {
+		t.Fatal(got)
 	}
 }

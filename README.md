@@ -4,7 +4,7 @@
 
 这个项目不把 `xray`、`sing-box`、`hysteria` 或 `mita` 的源码编进二进制，而是在宿主机直接跑官方原版内核，由一个独立的 Go 进程在外部接管用户同步、流量上报、限速、踢人和链式出站；另外内置了一个原生的 SSH 隧道服务端适配器（`-core ssh`）。
 
-依赖只有 Go 标准库和 `golang.org/x/crypto/ssh`（不引入 `net/http`），Linux 静态编译大概 6–8 MB，常驻内存十几 MB，适合 256M/512M 的小内存机器。纯控制面模式下重启或升级外壳不会动宿主机原有的内核进程，也不影响在线连接；开启本地 SOCKS5 代理或使用内置 `-core ssh` 时，经由外壳转发的连接会在外壳重启时断开（外部内核进程本身不受影响）。
+生产依赖包括 Go 标准库、`golang.org/x/crypto/ssh` 和 `golang.org/x/crypto/x509roots/fallback`。CI 检查生产依赖树中没有 `net/http`。Go 运行时默认软内存上限为 32 MiB。纯控制面模式下重启或升级外壳不会动宿主机原有的内核进程，也不影响在线连接；开启本地 SOCKS5 代理或使用内置 `-core ssh` 时，经由外壳转发的连接会在外壳重启时断开（外部内核进程本身不受影响）。
 
 ## 支持的内核
 
@@ -55,6 +55,21 @@ git clone https://github.com/ashvvvvv/mini-agent-shell.git && cd mini-agent-shel
 ./mini-agent-shell adapters
 ./mini-agent-shell capabilities -core xray
 ```
+
+## V2 控制面
+
+默认保留 V1。启用 V2 时，每个实例使用独立、持久、仅服务用户可读写的状态目录。拓扑槽和生成的配置可能包含私钥。首次启动可通过环境变量 `BOOTSTRAP_TOKEN` 或 `-bootstrap-token` 提供一次性入网码。换取正式凭据后，进程会原子更新 `-env-file` 的 `PANEL_TOKEN`。已有正式凭据时直接使用。
+
+```bash
+mini-agent-shell -panel-v2 -core ssh -agent-uid example-01 \
+  -panel-url https://agent.example.com -state-dir /var/lib/mini-agent-shell \
+  -env-file /etc/mini-agent-shell/agent.env -poll-every 10s -ring-retention 72h
+```
+
+- 通过进程管理器运行。收到新拓扑或 `SIGHUP` 后，进程完成末次采样、持久化和有时限的推送，再以 `75` 退出。重启时验证候选配置和监听，成功后晋升，失败则回退。`-retry-topology` 可单次清除失败锁，避免把它写入长期启动参数。`nodes: []` 关闭业务服务，继续对账和接收新配置。
+- 默认由外壳生成配置并直接启动 Xray、sing-box 或 Hysteria。`-exec-start` 可覆盖命令。Mita 通过现有守护进程的 CLI 加载配置。使用现有内核时加 `-topology-attach`，确保宿主机配置与面板的标签、监听和出站一致。生成模式下 Xray 和 sing-box 将 Shadowsocks 出站交给本机内核的独立认证回环入口处理。Attach 模式下 sing-box 无法自动创建该入口。依赖宿主机原生出站的连接不经过外壳限速器。
+- SSH 存量节点使用 `-key` 指定原有私钥路径。面板下发的每入站 Ed25519 私钥优先。核对指纹可运行 `mini-agent-shell export-hostkey --key /etc/mini-agent-shell/ssh_host_ed25519_key --public-only`。去掉 `--public-only` 会在标准输出中包含私钥，仅用于安全的离线迁移。
+- V2 默认使用状态目录下的 `outbox.json`。本地采样目标为 10 秒，实际窗口见停机日志。确认历史保存在 `.acked-ring.jsonl`，默认保留 72 小时。缺口超窗时，`/traffic/recover` 请求携带可恢复序号，面板须在事务内处置这些序号。客户端以匹配的 `recovery_id` 和 `new_epoch` 回执完成迁移。封存代缺口也沿用该换代流程。冲突隔离文件和重放产生的计费差异需要独立核账。
 
 ## 各内核用法
 
@@ -214,7 +229,7 @@ mini-agent-shell \
 ## 实现说明
 
 - 默认能用内核原生统计时只跑控制面，数据流不经过外壳；需要单用户限速、即时踢人、链式上游或 `sing-box` 计费时，外壳才在 `127.0.0.1` 起本地 SOCKS5 (TCP+UDP) 代理。Linux 下无限速的 TCP 转发走 `splice(2)`，面板动态下发限速后原地切到令牌桶，不断现有连接；UDP 用 `sync.Pool` 复用缓冲减少分配。
-- 计费按 `(inboundTag, uid)` 维护累计值和已确认游标，只有面板 `push` 返回 2xx 才推进游标，面板异常时留在下个周期补报。`-state-file` 检查点落盘默认关闭（因为 Xboard `push` 接口本身没有幂等键，异常重启时强制落盘可能重复记账），有需要可以手动指定路径开启。
+- V1 计费按 `(inboundTag, uid)` 维护累计值和已确认游标，只有面板 `push` 返回 2xx 才推进游标，面板异常时留在下个周期补报。`-state-file` 检查点落盘默认关闭（因为 Xboard `push` 接口本身没有幂等键，异常重启时强制落盘可能重复记账），有需要可以手动指定路径开启。
 - 上下行拆开做独立令牌桶，防止跑满下载时把 TCP ACK 憋死；活跃连接直接登记在对应用户的限速器上，删用户时直接 `Close()` 断开。
 
 ## 状态接口与参数
@@ -244,7 +259,7 @@ curl --unix-socket /run/mini-agent-shell-xray/stats.sock "http://localhost/stats
 | `-panel-url` / `-panel-token` | `""` | 面板地址和通信 Token |
 | `-panel-node-id` / `-panel-node-type` | `""` | 单节点 ID 和类型 |
 | `-panel-every` | `1m` | 用户同步与流量上报周期 |
-| `-state-file` | `""` | 未上报流量检查点文件路径（默认关闭） |
+| `-state-file` | `""` | V1 未上报流量检查点默认关闭，V2 默认使用状态目录下的 `outbox.json` |
 | `-users` | `""` | 本地静态用户 JSON（无面板调试用） |
 | `-api` | `unix:/tmp/mini-agent-shell.sock` | 只读状态接口监听地址，留空关闭 |
 | `-procs` / `-mem-limit-mb` / `-gc-percent` | `1` / `32` / `50` | 运行时 `GOMAXPROCS` / `GOMEMLIMIT` / `GOGC` |

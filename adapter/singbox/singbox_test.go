@@ -84,10 +84,10 @@ func TestSingboxAttachModeCheckAtomicWriteReloadAndNoOpSpeedLimit(t *testing.T) 
 				"users": [],
 				"tls": {
 					"enabled": true,
-					"server_name": "www.microsoft.com",
+					"server_name": "board.example.com",
 					"reality": {
 						"enabled": true,
-						"handshake": {"server": "www.microsoft.com", "server_port": 443},
+						"handshake": {"server": "board.example.com", "server_port": 443},
 						"private_key": "priv",
 						"short_id": ["abcd"]
 					}
@@ -345,8 +345,8 @@ func TestSingboxMarshalConfigIRDualVLESSAndHY2AndTopology(t *testing.T) {
 		ListenIP:   "0.0.0.0",
 		ServerPort: 443,
 		TLSSettings: panelapi.TLSSettings{
-			ServerName: "www.microsoft.com",
-			Dest:       "www.microsoft.com",
+			ServerName: "board.example.com",
+			Dest:       "board.example.com",
 			ServerPort: panelapi.StringInt("443"),
 			PrivateKey: "reality-priv",
 			ShortID:    "1234",
@@ -763,5 +763,39 @@ func TestSingboxVLESSFlowRespectsTransportAndPanelOverride(t *testing.T) {
 		if flow, ok := u0["flow"]; ok && flow != "" {
 			t.Fatalf("inbound %v unexpectedly set flow=%v", inb["tag"], flow)
 		}
+	}
+}
+
+func TestNativeRelayRetainsCredentialsAcrossUserUpdates(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "generated.json")
+	ir := core.BuildConfigIRFromInbounds([]core.InboundIR{{Tag: "entry", Protocol: "vless", Port: 443}})
+	ir.LocalRelays = []core.LocalRelay{{Tag: "relay", Port: 1080, Username: "internal", Password: "sample", OutboundTag: "hop"}}
+	ir.Outbounds = append(ir.Outbounds, core.OutboundIR{Tag: "hop", Protocol: "shadowsocks", Server: "198.51.100.10", Port: 8388, Method: "aes-128-gcm", Password: "sample"})
+	data, err := MarshalConfigIR(ir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeSingboxRunner{}
+	e, err := NewEngineWithRunner(core.AttachOptions{ConfigPath: path, EgressProxy: testPassthroughEgress(), LocalRelays: ir.LocalRelays}, nil, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if tags := e.InboundTags(); len(tags) != 1 || tags[0] != "entry" {
+		t.Fatal(tags)
+	}
+	if err = e.ApplyUsersByInbound(map[string][]panelapi.User{"entry": {{ID: 1, UUID: "one"}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	relay := runner.lastChecked["inbounds"].([]any)[1].(map[string]any)
+	rules := runner.lastChecked["route"].(map[string]any)["rules"].([]any)
+	if relay["listen"] != "127.0.0.1" || relay["users"].([]any)[0].(map[string]any)["username"] != "internal" || len(rules) != 2 || rules[1].(map[string]any)["outbound"] != "hop" {
+		t.Fatal("internal relay modified during user sync")
 	}
 }

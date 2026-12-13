@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -145,7 +144,7 @@ func (e *Engine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	ctx := context.Background()
+	ctx := e.opts.StartContext()
 
 	// 1. Inspect optional static -config file to auto-detect api.listen and
 	//    per-inbound metadata (flow, method, server key) for empty-client inbounds.
@@ -173,7 +172,10 @@ func (e *Engine) Start() error {
 	//    launch via -exec-start if configured, or briefly wait in attach mode
 	//    when systemd restarts xray and this sidecar together.
 	lsiOut, lsiErr := e.runAPI(ctx, "lsi")
-	if lsiErr != nil && strings.TrimSpace(e.opts.ExecStart) != "" {
+	if lsiErr == nil && len(e.opts.ManagedArgs) > 0 {
+		return fmt.Errorf("generated Xray API address is already occupied")
+	}
+	if lsiErr != nil && e.opts.HasStartCommand() {
 		if err := e.launchExecStart(); err != nil {
 			return fmt.Errorf("launch xray via -exec-start: %w", err)
 		}
@@ -316,7 +318,7 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	cmd := e.managedCmd
 	e.managedCmd = nil
-	hasEgress := e.opts.EgressProxy != nil
+	hasEgress := e.opts.EgressProxy != nil && len(e.inboundOrder) > 0
 	e.mu.Unlock()
 
 	// Cleanly detach our dynamic routing rules and SOCKS5 outbounds so an
@@ -358,10 +360,12 @@ type inboundSyncPlan struct {
 }
 
 func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
+	return e.ApplyUsersByInboundContext(context.Background(), usersByInbound, oldByInbound)
+}
+func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	ctx := context.Background()
 	now := e.now()
 	perUserEgress := e.isNativePerUserEgress()
 	anyInboundDrifted := false
@@ -688,7 +692,11 @@ func (e *Engine) waitForAPIReadyLocked(ctx context.Context, timeout time.Duratio
 		if time.Now().After(deadline) {
 			return out, err
 		}
-		time.Sleep(interval)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(interval):
+		}
 	}
 }
 
@@ -1169,13 +1177,17 @@ func (e *Engine) runAPI(ctx context.Context, subcmd string, extraArgs ...string)
 	return stdout, err
 }
 
-func (e *Engine) launchExecStart() error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/C", e.opts.ExecStart)
-	} else {
-		cmd = exec.Command("sh", "-c", e.opts.ExecStart)
+func (e *Engine) ManagedPID() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.managedCmd != nil && e.managedCmd.Process != nil {
+		return e.managedCmd.Process.Pid
 	}
+	return 0
+}
+
+func (e *Engine) launchExecStart() error {
+	cmd := e.opts.StartCommand()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -1205,4 +1217,23 @@ func writeTempJSON(data []byte) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+func (e *Engine) processIdentity() (int, uint64) {
+	pid := e.ManagedPID()
+	if pid > 0 && len(e.opts.ManagedArgs) > 0 {
+		return core.ProcessIdentity(pid)
+	}
+	binary := e.bin
+	return core.ExternalProcessIdentity(pid, binary)
+}
+func (e *Engine) ExportTrackerBaseline() (panelapi.TrackerBaseline, bool) {
+	if e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough {
+		return panelapi.TrackerBaseline{}, false
+	}
+	return e.tracker.Baseline(e.processIdentity())
+}
+func (e *Engine) ImportTrackerBaseline(b panelapi.TrackerBaseline) {
+	pid, start := e.processIdentity()
+	e.tracker.Restore(b, pid, start)
 }

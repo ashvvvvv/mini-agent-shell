@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -32,6 +34,10 @@ type FlowOverride struct {
 // AttachOptions configures how a sidecar Driver attaches to (or optionally
 // launches) an existing official proxy core binary on the host.
 type AttachOptions struct {
+	// StartupContext bounds external API discovery for a candidate.
+	StartupContext   context.Context
+	LocalRelays      []LocalRelay
+	ManagedArgs      []string                // V2 generated configuration, launched directly without a shell
 	ConfigPath       string                  // Optional base core config path; empty = inspect live running core in attach mode
 	BinaryPath       string                  // Path to host official binary (e.g. "mita", "/usr/bin/mita", "xray")
 	APIAddr          string                  // Optional external core control API address (e.g. "127.0.0.1:10085" for xray)
@@ -43,8 +49,40 @@ type AttachOptions struct {
 	DefaultVLESSFlow FlowOverride            // Optional single-inbound VLESS flow override when managing one inbound
 }
 
-// Engine is the runtime sidecar controller contract wrapping an existing
-// official proxy binary (mita, xray, hysteria, sing-box, etc.).
+// StartContext keeps legacy attaches unbounded unless a caller supplied a deadline.
+func (o AttachOptions) StartContext() context.Context {
+	if o.StartupContext != nil {
+		return o.StartupContext
+	}
+	return context.Background()
+}
+
+func (o AttachOptions) HasStartCommand() bool {
+	return len(o.ManagedArgs) > 0 || strings.TrimSpace(o.ExecStart) != ""
+}
+
+// StartCommand preserves the V1 shell command and keeps the PID of a generated
+// core as the direct child for signal delivery and counter attribution.
+func (o AttachOptions) StartCommand() *exec.Cmd {
+	if len(o.ManagedArgs) > 0 {
+		return exec.Command(o.BinaryPath, o.ManagedArgs...)
+	}
+	if runtime.GOOS == "windows" {
+		return exec.Command("cmd", "/C", o.ExecStart)
+	}
+	return exec.Command("sh", "-c", o.ExecStart)
+}
+
+type ContextUserApplier interface {
+	ApplyUsersByInboundContext(context.Context, map[string][]panelapi.User, map[string]map[int]panelapi.User) error
+}
+
+type BaselineProvider interface {
+	ExportTrackerBaseline() (panelapi.TrackerBaseline, bool)
+	ImportTrackerBaseline(panelapi.TrackerBaseline)
+}
+
+// Engine provides the runtime lifecycle of a native or external adapter.
 type Engine interface {
 	Start() error
 	Close() error

@@ -19,3 +19,16 @@ users.json
 *.sock
 *.csv
 *.log
+
+# Agent credentials, V2 topology slots and accounting state
+agent.env
+ssh_host_ed25519_key
+topology.candidate.json
+topology.last-good.json
+topology.failed.*.json
+topology.failure-lock.json
+outbox.json
+*.acked-ring.jsonl
+*.quarantine.*.json
+*.corrupt.*
+.agent-*

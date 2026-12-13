@@ -463,3 +463,61 @@ func TestChainedSOCKS5UpstreamTCPAndUDP(t *testing.T) {
 		t.Fatalf("chained snapshot[mieru-in][401] = %v, want [%d %d]", gotStats, wantBytes, wantBytes)
 	}
 }
+
+func TestInboundUpstreamsAndDynamicIsolation(t *testing.T) {
+	mgr := core.NewUserManager(0)
+	if err := mgr.ApplyEngineByInbound(nil, map[string][]panelapi.User{"first": {{ID: 1, UUID: "one"}}, "second": {{ID: 2, UUID: "two"}}}); err != nil {
+		t.Fatal(err)
+	}
+	upstream, err := StartServer(Options{RequireAuth: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	s, err := StartServer(Options{RequireAuth: true, AllowDynamicUsers: true, AccountDynamicUsers: true}, core.NewTrafficHook(mgr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ep := upstream.Endpoint()
+	routes := map[string]string{"first": "socks5://" + ep.Username + ":" + ep.Password + "@" + upstream.Addr(), "second": "direct"}
+	if err = s.SetInboundUpstreams(routes); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SetInboundUpstreams(map[string]string{"first": "invalid"}); err == nil {
+		t.Fatal("invalid route accepted")
+	}
+	if _, ok := s.upstreamFor("first").(*socks5Upstream); !ok {
+		t.Fatal("lost previous route")
+	}
+	if _, ok := s.upstreamFor("second").(*directUpstream); !ok || s.upstreamFor("unknown") != s.defaultUpstream {
+		t.Fatal("wrong fallback")
+	}
+	for _, bad := range []string{"second|1", "absent|1", "first|two"} {
+		conn, rep := dialSocks5WithCreds(t, s.Addr(), bad, s.Endpoint().Password)
+		conn.Close()
+		if rep == 0 {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+	tcp, _, cleanup := startEchoServers(t)
+	defer cleanup()
+	for _, udp := range []bool{false, true} {
+		conn, rep := dialSocks5WithCreds(t, s.Addr(), "first|1", s.Endpoint().Password)
+		if rep != 0 {
+			t.Fatal("authorized user rejected")
+		}
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if udp {
+			socks5UDPAssociate(t, conn)
+		} else {
+			socks5Connect(t, conn, tcp)
+			conn.Write([]byte("ok"))
+			var echo [2]byte
+			if _, err = io.ReadFull(conn, echo[:]); err != nil || string(echo[:]) != "ok" {
+				t.Fatal("tcp echo failed")
+			}
+		}
+		conn.Close()
+	}
+}

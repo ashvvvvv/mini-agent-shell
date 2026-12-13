@@ -19,8 +19,8 @@ func TestResolveVLESSDecryptionFromEncryptionSettings(t *testing.T) {
 			"private_key": "test-pq-priv-key"
 		},
 		"tls_settings": {
-			"server_name": "www.microsoft.com",
-			"dest": "www.microsoft.com",
+			"server_name": "board.example.com",
+			"dest": "board.example.com",
 			"server_port": "443",
 			"short_id": "1a2b3c4d",
 			"private_key": "reality-priv-key",

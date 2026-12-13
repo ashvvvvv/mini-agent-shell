@@ -3,6 +3,9 @@ package ssh
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -790,4 +793,45 @@ func TestMarshalConfigIRSingleFallbackAndBindRollback(t *testing.T) {
 		t.Fatalf("expected rolled-back port %d to be free, got: %v", firstPort, err)
 	}
 	_ = rebind.Close()
+}
+
+func TestPerInboundHostKeysAndExport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "local")
+	local, err := LoadOrCreateHostKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, err := ExportHostKey(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exported.FingerprintSHA256 != gossh.FingerprintSHA256(local.PublicKey()) || exported.PublicKeyAuthorized != strings.TrimSpace(string(gossh.MarshalAuthorizedKey(local.PublicKey()))) {
+		t.Fatal("export changed public identity")
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, _ := gossh.NewPublicKey(pub)
+	seed := base64.StdEncoding.EncodeToString(priv.Seed())
+	cfg := Config{HostKeyPath: path, Inbounds: []InboundConfig{{Tag: "local", Listen: "127.0.0.1"}, {Tag: "seed", Listen: "127.0.0.1", HostPrivateKey: seed}, {Tag: "pem", Listen: "127.0.0.1", HostPrivateKey: exported.PrivateKeyPEM}}}
+	e, err := NewEngineFromConfig(cfg, core.AttachOptions{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	keys := e.SSHPublicKeys()
+	if len(keys) != 3 || keys[0] != exported.PublicKeyAuthorized || keys[1] != strings.TrimSpace(string(gossh.MarshalAuthorizedKey(sshPub))) || keys[2] != keys[0] {
+		t.Fatal("inbound signers mismatch")
+	}
+	if _, err = parseHostPrivateKey("bad"); err == nil {
+		t.Fatal("invalid managed key accepted")
+	}
+	if _, err = ExportHostKey(filepath.Join(dir, "missing")); err == nil {
+		t.Fatal("export must never create a key")
+	}
 }

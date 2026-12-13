@@ -4,11 +4,20 @@ package core
 // from Xboard/UniProxy node metadata and topology definitions. Core drivers only
 // translate ConfigIR into their native configuration format via Driver.MarshalConfig.
 type ConfigIR struct {
+	LocalRelays   []LocalRelay  `json:"-"`
+	APIAddr       string        `json:"api_addr,omitempty"`
 	LogLevel      string        `json:"log_level,omitempty"`
 	Inbounds      []InboundIR   `json:"inbounds"`
 	Outbounds     []OutboundIR  `json:"outbounds"`
 	Routes        []RouteRuleIR `json:"routes,omitempty"`
 	FinalOutbound string        `json:"final_outbound"`
+}
+
+// LocalRelay routes an authenticated loopback SOCKS listener to one native
+// outbound after the agent has counted and limited the traffic.
+type LocalRelay struct {
+	Tag, OutboundTag, Username, Password string
+	Port                                 int
 }
 
 // InboundIR describes a single normalized inbound listener (currently "vless" or "hysteria2").
@@ -43,7 +52,8 @@ type InboundIR struct {
 
 // SSHIR holds normalized SSH tunnel server inbound parameters.
 type SSHIR struct {
-	HostKeyPath string `json:"host_key_path,omitempty"`
+	HostPrivateKey string `json:"host_private_key_ed25519,omitempty"`
+	HostKeyPath    string `json:"host_key_path,omitempty"`
 }
 
 // MieruPortBindingIR represents one Mieru port or port-range listener binding.

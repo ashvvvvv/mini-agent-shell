@@ -353,16 +353,28 @@ func (e *Engine) Start() error {
 		cfg = norm
 	}
 
-	signer, err := LoadOrCreateHostKey(cfg.HostKeyPath)
-	if err != nil {
-		return err
-	}
-
+	var local gossh.Signer
 	opened := make([]*inboundRuntime, 0, len(cfg.Inbounds))
 	order := make([]string, 0, len(cfg.Inbounds))
 	byTag := make(map[string]*inboundRuntime, len(cfg.Inbounds))
 
 	for _, inbCfg := range cfg.Inbounds {
+		var signer gossh.Signer
+		var err error
+		if inbCfg.HostPrivateKey != "" {
+			signer, err = parseHostPrivateKey(inbCfg.HostPrivateKey)
+		} else {
+			if local == nil {
+				local, err = LoadOrCreateHostKey(cfg.HostKeyPath)
+			}
+			signer = local
+		}
+		if err != nil {
+			for _, prev := range opened {
+				_ = prev.ln.Close()
+			}
+			return err
+		}
 		up, err := parseSSHUpstream(inbCfg.Upstream)
 		if err != nil {
 			for _, prev := range opened {
@@ -394,13 +406,12 @@ func (e *Engine) Start() error {
 		order = append(order, inbCfg.Tag)
 	}
 
-	e.hostSigner = signer
+	e.hostSigner = opened[0].signer
 	e.inbounds = byTag
 	e.inboundOrder = order
 	e.started = true
 
-	pubLine := strings.TrimSpace(string(gossh.MarshalAuthorizedKey(signer.PublicKey())))
-	log.Printf("ssh server started: inbounds=%v host_key=%q", order, pubLine)
+	log.Printf("ssh server started: inbounds=%v", order)
 
 	for _, rt := range opened {
 		e.wg.Add(1)
@@ -409,6 +420,16 @@ func (e *Engine) Start() error {
 	return nil
 }
 
+func (e *Engine) SSHPublicKeys() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, 0, len(e.inboundOrder))
+	for _, tag := range e.inboundOrder {
+		pub := e.inbounds[tag].signer.PublicKey()
+		out = append(out, strings.TrimSpace(string(gossh.MarshalAuthorizedKey(pub))))
+	}
+	return out
+}
 func (e *Engine) Close() error {
 	e.mu.Lock()
 	if e.closed {
@@ -513,6 +534,8 @@ func (e *Engine) acceptLoop(inl *inboundRuntime) {
 func (e *Engine) serveConn(inl *inboundRuntime, rawConn net.Conn) {
 	defer e.wg.Done()
 	defer rawConn.Close()
+	stop := context.AfterFunc(e.ctx, func() { _ = rawConn.Close() })
+	defer stop()
 
 	_ = rawConn.SetDeadline(time.Now().Add(sshHandshakeTimeout))
 	srvCfg := &gossh.ServerConfig{

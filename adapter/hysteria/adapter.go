@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+
 	"os"
 	"os/exec"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -155,7 +155,7 @@ func (e *Engine) Start() error {
 		rawCfg = data
 	}
 
-	managedExec := strings.TrimSpace(e.opts.ExecStart) != ""
+	managedExec := e.opts.HasStartCommand()
 	canRewriteJSON := managedExec && meta.IsJSON && cfgPath != ""
 	trustExternalAuth := strings.TrimSpace(os.Getenv("HYSTERIA_TRUST_EXTERNAL_AUTH")) == "1"
 
@@ -222,7 +222,7 @@ func (e *Engine) Start() error {
 	}
 
 	// 3. Start pure-stdlib HTTP auth callback server before launching managed hysteria.
-	authSrv, err := startAuthServer(authListen, authPath, e.hook)
+	authSrv, err := startAuthServer(authListen, authPath, e.hook, e.inboundTag)
 	if err != nil {
 		return err
 	}
@@ -284,7 +284,7 @@ func (e *Engine) Start() error {
 		attempts = 25 // up to ~5s startup grace for newly launched managed process
 	}
 	for i := 0; i < attempts; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(e.opts.StartContext(), 3*time.Second)
 		initial, probeErr = fetchTraffic(ctx, e.statsAddr, e.statsSecret)
 		cancel()
 		if probeErr == nil {
@@ -294,7 +294,12 @@ func (e *Engine) Start() error {
 			break
 		}
 		if i+1 < attempts {
-			time.Sleep(200 * time.Millisecond)
+			select {
+			case <-e.opts.StartContext().Done():
+				cleanupOnErr()
+				return e.opts.StartContext().Err()
+			case <-time.After(200 * time.Millisecond):
+			}
 		}
 	}
 	if probeErr != nil {
@@ -335,6 +340,9 @@ func (e *Engine) InboundTags() []string {
 // succeeds, and on first sync after cold start/crash `GET /online` reconciles
 // any active sessions whose panel accounts no longer exist (H-01 / R-04).
 func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
+	return e.ApplyUsersByInboundContext(context.Background(), usersByInbound, oldByInbound)
+}
+func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
 	next := usersByInbound[e.inboundTag]
 	old := oldByInbound[e.inboundTag]
 
@@ -405,7 +413,7 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 
 	reconciledOK := false
 	if needReconcile {
-		recCtx, recCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recCtx, recCancel := context.WithTimeout(ctx, 5*time.Second)
 		online, err := fetchOnline(recCtx, statsAddr, statsSecret)
 		recCancel()
 		if err != nil {
@@ -451,7 +459,7 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 		authSrv.setRevoked(deletedIDs, activeIDs, rotatedOldCreds)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	e.flushPendingKicks(ctx)
 	return nil
@@ -511,17 +519,43 @@ func (e *Engine) flushPendingKicks(ctx context.Context) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) launchExecStart() error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/C", e.opts.ExecStart)
-	} else {
-		cmd = exec.Command("sh", "-c", e.opts.ExecStart)
+func (e *Engine) ManagedPID() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.managedCmd != nil && e.managedCmd.Process != nil {
+		return e.managedCmd.Process.Pid
 	}
+	return 0
+}
+
+func (e *Engine) launchExecStart() error {
+	cmd := e.opts.StartCommand()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	e.managedCmd = cmd
 	log.Printf("started managed external hysteria via -exec-start (pid %d)", cmd.Process.Pid)
 	return nil
+}
+
+func (e *Engine) processIdentity() (int, uint64) {
+	pid := e.ManagedPID()
+	if pid > 0 && len(e.opts.ManagedArgs) > 0 {
+		return core.ProcessIdentity(pid)
+	}
+	binary := e.opts.BinaryPath
+	if binary == "" {
+		binary = "hysteria"
+	}
+	return core.ExternalProcessIdentity(pid, binary)
+}
+func (e *Engine) ExportTrackerBaseline() (panelapi.TrackerBaseline, bool) {
+	if e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough {
+		return panelapi.TrackerBaseline{}, false
+	}
+	return e.tracker.Baseline(e.processIdentity())
+}
+func (e *Engine) ImportTrackerBaseline(b panelapi.TrackerBaseline) {
+	pid, start := e.processIdentity()
+	e.tracker.Restore(b, pid, start)
 }

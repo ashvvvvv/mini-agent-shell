@@ -10,7 +10,6 @@ import (
 	"net"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"mini-agent-shell/core"
@@ -48,66 +47,9 @@ func ParseTrafficJSON(raw []byte) (map[string][2]int64, error) {
 	return out, nil
 }
 
-// MetricsTracker converts Hysteria 2's cumulative per-user traffic counters
-// into monotonic deltas fed into core.TrafficHook, with baseline seeding on
-// attach and restart-zero protection.
-type MetricsTracker struct {
-	mu   sync.Mutex
-	last map[string][2]int64
-}
+type MetricsTracker = core.MetricsTracker
 
-func NewMetricsTracker() *MetricsTracker {
-	return &MetricsTracker{
-		last: make(map[string][2]int64),
-	}
-}
-
-func (t *MetricsTracker) Seed(initial map[string][2]int64) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for id, vals := range initial {
-		t.last[id] = vals
-	}
-}
-
-func (t *MetricsTracker) Apply(current map[string][2]int64, hook *core.TrafficHook, inboundTag string) {
-	if hook == nil || len(current) == 0 {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	for id, cur := range current {
-		prev, seen := t.last[id]
-		var dUp, dDown int64
-		if !seen {
-			dUp = cur[0]
-			dDown = cur[1]
-		} else {
-			if cur[0] >= prev[0] {
-				dUp = cur[0] - prev[0]
-			} else {
-				// Hysteria server restarted and counters reset from 0.
-				dUp = cur[0]
-			}
-			if cur[1] >= prev[1] {
-				dDown = cur[1] - prev[1]
-			} else {
-				dDown = cur[1]
-			}
-		}
-		t.last[id] = cur
-		if dUp > 0 || dDown > 0 {
-			st := hook.Storage(inboundTag, id)
-			if dUp > 0 {
-				st.UpCounter.Add(dUp)
-			}
-			if dDown > 0 {
-				st.DownCounter.Add(dDown)
-			}
-		}
-	}
-}
+func NewMetricsTracker() *MetricsTracker { return core.NewMetricsTracker(false) }
 
 // doHysteriaAPI performs a minimal pure-stdlib HTTP/1.1 request against
 // Hysteria 2's `trafficStats` API (using raw `Authorization: <secret>`).

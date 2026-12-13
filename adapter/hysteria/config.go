@@ -214,6 +214,10 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 		listen = net.JoinHostPort(ip, strconv.Itoa(hy2In.Port))
 	}
 
+	statsListen := ir.APIAddr
+	if statsListen == "" {
+		statsListen = defaultStatsListen
+	}
 	root := map[string]any{
 		"listen": listen,
 		"tls": map[string]any{
@@ -227,7 +231,7 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 			},
 		},
 		"trafficStats": map[string]any{
-			"listen": defaultStatsListen,
+			"listen": statsListen,
 			"secret": secret,
 		},
 	}

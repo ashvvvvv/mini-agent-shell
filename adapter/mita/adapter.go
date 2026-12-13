@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -115,11 +115,11 @@ func (e *Engine) Start() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	ctx := context.Background()
+	ctx := e.opts.StartContext()
 
 	// 1. Verify host mita daemon is reachable; optionally run ExecStart if configured.
 	statusOut, statusErr := e.checkStatus(ctx)
-	if statusErr != nil && strings.TrimSpace(e.opts.ExecStart) != "" {
+	if statusErr != nil && e.opts.HasStartCommand() {
 		if err := e.launchExecStart(); err != nil {
 			return fmt.Errorf("launch mita via -exec-start: %w", err)
 		}
@@ -129,7 +129,11 @@ func (e *Engine) Start() error {
 			if statusErr == nil {
 				break
 			}
-			time.Sleep(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
 		}
 	}
 	if statusErr != nil {
@@ -207,6 +211,9 @@ func (e *Engine) InboundTags() []string {
 }
 
 func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
+	return e.ApplyUsersByInboundContext(context.Background(), usersByInbound, oldByInbound)
+}
+func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound map[string][]panelapi.User, oldByInbound map[string]map[int]panelapi.User) error {
 	next := usersByInbound[e.inboundTag]
 	old := oldByInbound[e.inboundTag]
 	if old == nil {
@@ -245,15 +252,22 @@ func (e *Engine) ApplyUsersByInbound(usersByInbound map[string][]panelapi.User, 
 	}
 	defer os.Remove(tmpPath)
 
-	ctx := context.Background()
 	if _, _, err := e.runner.Run(ctx, e.bin, "replace", "config", tmpPath); err != nil {
 		return fmt.Errorf("apply mita config: %w", err)
 	}
 
 	if e.needEgressRestart {
-		_, _, _ = e.runner.Run(ctx, e.bin, "stop")
+		if err := e.PollStats(ctx); err != nil {
+			return fmt.Errorf("sample before mita stop: %w", err)
+		}
+		if _, _, err := e.runner.Run(ctx, e.bin, "stop"); err != nil {
+			return fmt.Errorf("stop mita: %w", err)
+		}
 		if _, _, err := e.runner.Run(ctx, e.bin, "start"); err != nil {
 			return fmt.Errorf("restart mita proxy for egress change: %w", err)
+		}
+		if e.opts.EgressProxy == nil || !e.opts.EgressProxy.UserPassthrough {
+			e.tracker.Reset()
 		}
 		e.needEgressRestart = false
 		e.proxyRunning = true
@@ -314,13 +328,17 @@ func isMitaProxyRunning(statusOutput string) bool {
 	return strings.Contains(lower, "running")
 }
 
-func (e *Engine) launchExecStart() error {
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/C", e.opts.ExecStart)
-	} else {
-		cmd = exec.Command("sh", "-c", e.opts.ExecStart)
+func (e *Engine) ManagedPID() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.managedCmd != nil && e.managedCmd.Process != nil {
+		return e.managedCmd.Process.Pid
 	}
+	return 0
+}
+
+func (e *Engine) launchExecStart() error {
+	cmd := e.opts.StartCommand()
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -350,4 +368,23 @@ func writeTempConfig(data []byte) (string, error) {
 		return "", err
 	}
 	return path, nil
+}
+
+func (e *Engine) processIdentity() (int, uint64) {
+	pid := e.ManagedPID()
+	if pid > 0 && len(e.opts.ManagedArgs) > 0 {
+		return core.ProcessIdentity(pid)
+	}
+	binary := e.bin
+	return core.ExternalProcessIdentity(pid, binary)
+}
+func (e *Engine) ExportTrackerBaseline() (panelapi.TrackerBaseline, bool) {
+	if e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough {
+		return panelapi.TrackerBaseline{}, false
+	}
+	return e.tracker.Baseline(e.processIdentity())
+}
+func (e *Engine) ImportTrackerBaseline(b panelapi.TrackerBaseline) {
+	pid, start := e.processIdentity()
+	e.tracker.Restore(b, pid, start)
 }

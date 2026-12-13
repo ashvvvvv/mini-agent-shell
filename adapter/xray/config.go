@@ -90,13 +90,17 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 		})
 	}
 
+	for _, relay := range ir.LocalRelays {
+		inbounds = append(inbounds, map[string]any{"tag": relay.Tag, "protocol": "socks", "listen": "127.0.0.1", "port": relay.Port, "settings": map[string]any{"auth": "password", "accounts": []map[string]string{{"user": relay.Username, "pass": relay.Password}}, "udp": true, "ip": "127.0.0.1"}})
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{relay.Tag}, "outboundTag": relay.OutboundTag})
+	}
 	root := map[string]any{
 		"log": map[string]any{
 			"loglevel": logLevel,
 		},
 		"api": map[string]any{
 			"tag":      "api",
-			"listen":   defaultAPIAddr,
+			"listen":   firstNonEmpty(ir.APIAddr, defaultAPIAddr),
 			"services": []string{"HandlerService", "StatsService", "RoutingService"},
 		},
 		"stats": map[string]any{},

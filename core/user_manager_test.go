@@ -94,3 +94,50 @@ func TestAuthenticateCredentialRejectsNumericIDAndDisplayName(t *testing.T) {
 		t.Fatalf("Resolve(alice) = %q, want 301", got)
 	}
 }
+
+func TestInboundMembershipAndDisabledNodeHotUpdate(t *testing.T) {
+	m := NewUserManager(0)
+	a, b, _, _ := m.DirectionalLimiters("")
+	if a == nil || b == nil || a.Active() || b.Active() {
+		t.Fatal("disabled pair missing")
+	}
+	members := map[string][]panelapi.User{"a": {{ID: 1, UUID: "one"}}, "b": {{ID: 2, UUID: "two"}}}
+	if err := m.ApplyEngineByInbound(nil, members); err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []string{"b", "missing", ""} {
+		if m.IsActiveOnInbound(tag, "1") {
+			t.Fatalf("member leaked to %q", tag)
+		}
+		if _, ok := m.AuthenticateCredentialOnInbound(tag, "one"); ok {
+			t.Fatal("credential leaked")
+		}
+	}
+	if id, ok := m.AuthenticateCredentialOnInbound("a", "one"); !ok || id != "1" || !m.IsActiveOnInbound("a", "1") {
+		t.Fatal("missing member")
+	}
+	if _, ok := m.AuthenticateCredentialOnInbound("a", "1"); ok {
+		t.Fatal("id accepted as credential")
+	}
+	snap := m.InboundSnapshot("a")
+	delete(snap, 1)
+	if m.InboundSnapshot("a")[1].Password != "one" {
+		t.Fatal("snapshot alias")
+	}
+	m.SetNodeRate(17)
+	if a.Rate() != MbpsToBytes(17) || b.Rate() != a.Rate() {
+		t.Fatal("live update failed")
+	}
+	m.SetNodeRate(0)
+	if a.Active() || b.Active() || a.Closed() {
+		t.Fatal("disabled path lost")
+	}
+	members["b"] = members["a"]
+	members["a"] = nil
+	if err := m.ApplyEngineByInbound(nil, members); err != nil {
+		t.Fatal(err)
+	}
+	if m.IsActiveOnInbound("a", "1") || !m.IsActiveOnInbound("b", "1") {
+		t.Fatal("revocation did not isolate membership")
+	}
+}

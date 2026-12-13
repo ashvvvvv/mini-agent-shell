@@ -21,6 +21,7 @@ const maxAuthReqBodyBytes = 64 << 10
 // implementing Hysteria 2's `auth.type: http` protocol with persistent
 // keep-alive support for sub-millisecond authentication latency.
 type authServer struct {
+	inboundTag   string
 	ln           net.Listener
 	expectedPath string
 	hook         *core.TrafficHook
@@ -31,7 +32,7 @@ type authServer struct {
 	revokedCreds map[string]struct{} // rotated old secrets blocked before POST /kick while allowing new secrets (H-01)
 }
 
-func startAuthServer(listenAddr, expectedPath string, hook *core.TrafficHook) (*authServer, error) {
+func startAuthServer(listenAddr, expectedPath string, hook *core.TrafficHook, tags ...string) (*authServer, error) {
 	if strings.TrimSpace(listenAddr) == "" {
 		listenAddr = defaultAuthListen
 	}
@@ -42,7 +43,11 @@ func startAuthServer(listenAddr, expectedPath string, hook *core.TrafficHook) (*
 	if err != nil {
 		return nil, fmt.Errorf("listen hysteria auth callback %q: %w", listenAddr, err)
 	}
-	s := &authServer{
+	var tag string
+	if len(tags) > 0 {
+		tag = tags[0]
+	}
+	s := &authServer{inboundTag: tag,
 		ln:           ln,
 		expectedPath: expectedPath,
 		hook:         hook,
@@ -223,12 +228,18 @@ func (s *authServer) authenticate(body []byte) string {
 
 	users := s.hook.Users()
 	matchedSecret := credential
-	resolvedID, ok := users.AuthenticateCredential(credential)
+	authenticate := func(secret string) (string, bool) {
+		if s.inboundTag == "" {
+			return users.AuthenticateCredential(secret)
+		}
+		return users.AuthenticateCredentialOnInbound(s.inboundTag, secret)
+	}
+	resolvedID, ok := authenticate(credential)
 	if !ok {
 		// Support optional "<label>:<secret>" format while still strictly
 		// authenticating ONLY genuine per-user secrets (never numeric ID or Name).
 		if label, pass, hasColon := strings.Cut(credential, ":"); hasColon && pass != "" {
-			if id, passOK := users.AuthenticateCredential(pass); passOK {
+			if id, passOK := authenticate(pass); passOK {
 				// If a non-empty label matches some OTHER active user, reject cross-user spoofing.
 				if label != "" && users.IsActive(label) && s.hook.ResolveUser(label) != id {
 					return `{"ok":false}`

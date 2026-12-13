@@ -86,18 +86,20 @@ type Options struct {
 //   - Dynamic per-UUID auth, accounting, bidirectional rate limiting & instant kick
 //   - Direct or chained SOCKS5 upstream forwarding (TCP + UDP)
 type Server struct {
-	opts       Options
-	hook       *core.TrafficHook
-	upstream   upstreamDialer
-	ln         net.Listener
-	host       string
-	port       int
-	username   string
-	password   string
-	inboundTag atomic.Value // stores string; allows updating discovered tag after engine.Start()
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	opts             Options
+	hook             *core.TrafficHook
+	upstreamMu       sync.RWMutex
+	defaultUpstream  upstreamDialer
+	inboundUpstreams map[string]upstreamDialer
+	ln               net.Listener
+	host             string
+	port             int
+	username         string
+	password         string
+	inboundTag       atomic.Value // stores string; allows updating discovered tag after engine.Start()
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
 }
 
 func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
@@ -140,16 +142,16 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:     opts,
-		hook:     hook,
-		upstream: up,
-		ln:       ln,
-		host:     host,
-		port:     ta.Port,
-		username: user,
-		password: pass,
-		ctx:      ctx,
-		cancel:   cancel,
+		opts:            opts,
+		hook:            hook,
+		defaultUpstream: up,
+		ln:              ln,
+		host:            host,
+		port:            ta.Port,
+		username:        user,
+		password:        pass,
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	s.inboundTag.Store(opts.InboundTag)
 	s.wg.Add(1)
@@ -157,8 +159,34 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 	return s, nil
 }
 
-// SetInboundTag updates the default inbound tag used for TrafficHook stats
-// attribution when dynamic usernames do not carry an explicit "<tag>|<user>" prefix.
+// SetInboundUpstreams swaps all routes only after every URL parses.
+func (s *Server) SetInboundUpstreams(routes map[string]string) error {
+	next := make(map[string]upstreamDialer, len(routes))
+	for tag, raw := range routes {
+		up, err := parseUpstream(raw)
+		if err != nil || tag == "" {
+			return fmt.Errorf("invalid inbound upstream for %q", tag)
+		}
+		next[tag] = up
+	}
+	s.upstreamMu.Lock()
+	s.inboundUpstreams = next
+	s.upstreamMu.Unlock()
+	return nil
+}
+func (s *Server) upstreamFor(tag string) upstreamDialer {
+	if tag == "" {
+		tag = s.defaultInboundTag()
+	}
+	s.upstreamMu.RLock()
+	defer s.upstreamMu.RUnlock()
+	if u := s.inboundUpstreams[tag]; u != nil {
+		return u
+	}
+	return s.defaultUpstream
+}
+
+// SetInboundTag updates the fallback for usernames without an inbound prefix.
 func (s *Server) SetInboundTag(tag string) {
 	if s == nil {
 		return
@@ -187,6 +215,16 @@ func (s *Server) Addr() string {
 	return net.JoinHostPort(s.host, strconv.Itoa(s.port))
 }
 
+// Drain stops admission and joins active transfers before the final snapshot.
+func (s *Server) Drain() {
+	s.cancel()
+	if ln, ok := s.ln.(*net.TCPListener); ok {
+		_ = ln.SetDeadline(time.Now())
+	} else {
+		_ = s.ln.Close()
+	}
+	s.wg.Wait()
+}
 func (s *Server) Close() error {
 	s.cancel()
 	err := s.ln.Close()
@@ -201,7 +239,13 @@ func (s *Server) acceptLoop() {
 		if err != nil {
 			return
 		}
-		go s.handleConn(conn)
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			stop := context.AfterFunc(s.ctx, func() { _ = conn.Close() })
+			defer stop()
+			s.handleConn(conn)
+		}()
 	}
 }
 
@@ -332,7 +376,11 @@ func (s *Server) authenticateUserPass(conn net.Conn) (authIdentity, error) {
 
 	if s.opts.AllowDynamicUsers && s.hook != nil && s.hook.Users() != nil {
 		inOverride, rawUser := splitDynamicIdentity(userStr)
-		if s.hook.Users().IsActive(rawUser) {
+		tag := inOverride
+		if tag == "" {
+			tag = s.defaultInboundTag()
+		}
+		if (tag != "" && s.hook.Users().IsActiveOnInbound(tag, rawUser)) || (tag == "" && s.hook.Users().IsActive(rawUser)) {
 			if _, err := conn.Write([]byte{socks5UserPassVersion, 0x00}); err != nil {
 				return authIdentity{}, err
 			}
@@ -445,7 +493,7 @@ func (s *Server) sessionControls(ident authIdentity) (storage *counter.TrafficSt
 
 func (s *Server) handleConnect(clientConn net.Conn, ident authIdentity, dstHost string, dstPort int) {
 	dialCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	target, err := s.upstream.DialTCP(dialCtx, dstHost, dstPort)
+	target, err := s.upstreamFor(ident.inboundOverride).DialTCP(dialCtx, dstHost, dstPort)
 	cancel()
 	if err != nil {
 		rep := byte(socks5RepHostUnreachable)
@@ -459,6 +507,8 @@ func (s *Server) handleConnect(clientConn net.Conn, ident authIdentity, dstHost 
 		return
 	}
 	defer target.Close()
+	stop := context.AfterFunc(s.ctx, func() { _ = target.Close() })
+	defer stop()
 
 	var bindIP net.IP = net.IPv4zero
 	bindPort := 0
@@ -590,7 +640,7 @@ func (s *Server) handleUDPAssociate(ctrlConn net.Conn, ident authIdentity) {
 	_ = clientUDP.SetReadBuffer(1 << 20)
 	_ = clientUDP.SetWriteBuffer(1 << 20)
 
-	remoteRelay, err := s.upstream.OpenUDP(s.ctx)
+	remoteRelay, err := s.upstreamFor(ident.inboundOverride).OpenUDP(s.ctx)
 	if err != nil {
 		_ = writeSocks5Reply(ctrlConn, socks5RepServerFailure, net.IPv4zero, 0)
 		return

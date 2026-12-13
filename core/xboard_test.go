@@ -132,7 +132,7 @@ func TestBuildTopologyConfigIR(t *testing.T) {
 		NodeType: "vless",
 		Outbound: panelapi.OutboundSpec{
 			Type:       "shadowsocks",
-			Server:     "203.0.113.10",
+			Server:     "198.51.100.10",
 			ServerPort: 8388,
 			Method:     "2022-blake3-aes-128-gcm",
 			Password:   "ss-secret",

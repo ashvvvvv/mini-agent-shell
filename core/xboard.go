@@ -185,7 +185,9 @@ func vlessInboundIR(cfg panelapi.NodeConfig) (InboundIR, error) {
 	}
 	dest := net.JoinHostPort(handshakeHost, strconv.Itoa(handshakePort))
 	shortIDs := []string{""}
-	if tlsCfg.ShortID != "" {
+	if len(tlsCfg.ShortIDs) > 0 {
+		shortIDs = tlsCfg.ShortIDs
+	} else if tlsCfg.ShortID != "" {
 		shortIDs = []string{tlsCfg.ShortID}
 	}
 
@@ -293,7 +295,31 @@ func mieruInboundIR(cfg panelapi.NodeConfig) (InboundIR, error) {
 	}
 
 	var bindings []MieruPortBindingIR
-	if ms.PortRange != "" {
+	for _, b := range cfg.PortBindings {
+		if b.Protocol != "TCP" && b.Protocol != "UDP" {
+			return InboundIR{}, fmt.Errorf("invalid mieru binding protocol")
+		}
+		if b.PortRange != "" {
+			if a, z, ok := strings.Cut(b.PortRange, "-"); ok {
+				l, err1 := strconv.Atoi(a)
+				h, err2 := strconv.Atoi(z)
+				if err1 != nil || err2 != nil || l < 1 || h < l || h > 65535 || b.Port != 0 {
+					return InboundIR{}, fmt.Errorf("invalid mieru port range")
+				}
+			} else {
+				p, err := strconv.Atoi(b.PortRange)
+				if err != nil || p < 1 || p > 65535 || b.Port != 0 {
+					return InboundIR{}, fmt.Errorf("invalid mieru port range")
+				}
+				b.Port = p
+				b.PortRange = ""
+			}
+		} else if b.Port < 1 || b.Port > 65535 {
+			return InboundIR{}, fmt.Errorf("invalid mieru binding port")
+		}
+		bindings = append(bindings, MieruPortBindingIR(b))
+	}
+	if len(bindings) == 0 && ms.PortRange != "" {
 		for _, tok := range strings.Split(ms.PortRange, ",") {
 			tok = strings.TrimSpace(tok)
 			if tok == "" {
@@ -375,7 +401,9 @@ func anytlsInboundIR(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (Inbou
 			}
 		}
 		shortIDs := []string{""}
-		if tlsCfg.ShortID != "" {
+		if len(tlsCfg.ShortIDs) > 0 {
+			shortIDs = tlsCfg.ShortIDs
+		} else if tlsCfg.ShortID != "" {
 			shortIDs = []string{tlsCfg.ShortID}
 		}
 		inb.Reality = &RealityIR{
@@ -433,7 +461,7 @@ func sshInboundIR(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (InboundI
 		Listen:   DefaultListen(cfg.ListenIP),
 		Port:     cfg.ServerPort,
 		SSH: &SSHIR{
-			HostKeyPath: hostKeyPath,
+			HostKeyPath: hostKeyPath, HostPrivateKey: cfg.HostPrivateKey,
 		},
 	}, nil
 }

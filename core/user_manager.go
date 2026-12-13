@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"sync"
@@ -43,15 +44,15 @@ func (p limiterPair) Close() {
 // is NEVER held while Engine.ApplyUsersByInbound is called, because inbound
 // methods may in turn invoke callbacks that resolve users.
 type UserManager struct {
-	applyMu       sync.Mutex
-	mu            sync.Mutex
-	users         map[int]panelapi.User
-	bySecret      map[string]int // identity lookup (ID / UUID / Password / Name) for trusted internal stats & loopback passthrough
-	byCredential  map[string]int // strict authentication lookup (real secret UUID / Password ONLY; never numeric ID or display Name)
-	byInbound     map[string]map[int]panelapi.User
-	nodeLimit     *limiterPair
-	limiters      map[int]*limiterPair
-	userLimitFlag bool
+	applyMu        sync.Mutex
+	mu             sync.Mutex
+	users          map[int]panelapi.User
+	bySecret       map[string]int // identity lookup (ID / UUID / Password / Name) for trusted internal stats & loopback passthrough
+	byCredential   map[string]int // strict authentication lookup (real secret UUID / Password ONLY; never numeric ID or display Name)
+	inboundMembers map[string]map[int]struct{}
+	nodeLimit      *limiterPair
+	limiters       map[int]*limiterPair
+	userLimitFlag  bool
 }
 
 func NewUserManager(nodeMbps int) *UserManager {
@@ -59,19 +60,15 @@ func NewUserManager(nodeMbps int) *UserManager {
 }
 
 func NewUserManagerWithOptions(nodeMbps int, enableUserRateLimit bool) *UserManager {
-	var nodeLim *limiterPair
-	if nodeMbps > 0 {
-		p := newLimiterPair(MbpsToBytes(nodeMbps))
-		nodeLim = &p
-	}
+	nodeLim := newLimiterPair(MbpsToBytes(nodeMbps))
 	return &UserManager{
-		users:         make(map[int]panelapi.User),
-		bySecret:      make(map[string]int),
-		byCredential:  make(map[string]int),
-		byInbound:     make(map[string]map[int]panelapi.User),
-		nodeLimit:     nodeLim,
-		limiters:      make(map[int]*limiterPair),
-		userLimitFlag: enableUserRateLimit,
+		users:          make(map[int]panelapi.User),
+		bySecret:       make(map[string]int),
+		byCredential:   make(map[string]int),
+		inboundMembers: nil,
+		nodeLimit:      &nodeLim,
+		limiters:       make(map[int]*limiterPair),
+		userLimitFlag:  enableUserRateLimit,
 	}
 }
 
@@ -147,6 +144,9 @@ func (m *UserManager) ApplyEngine(engine Engine, users []panelapi.User) error {
 // ApplyEngineByInbound applies an independent user list per inbound tag.
 // Tags not present in usersByInbound end up with no users.
 func (m *UserManager) ApplyEngineByInbound(engine Engine, usersByInbound map[string][]panelapi.User) error {
+	return m.ApplyEngineByInboundContext(context.Background(), engine, usersByInbound)
+}
+func (m *UserManager) ApplyEngineByInboundContext(ctx context.Context, engine Engine, usersByInbound map[string][]panelapi.User) error {
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
 
@@ -163,15 +163,7 @@ func (m *UserManager) ApplyEngineByInbound(engine Engine, usersByInbound map[str
 	oldByInbound := make(map[string]map[int]panelapi.User, len(tags))
 	m.mu.Lock()
 	for _, tag := range tags {
-		if old, ok := m.byInbound[tag]; ok {
-			cp := make(map[int]panelapi.User, len(old))
-			for k, v := range old {
-				cp[k] = v
-			}
-			oldByInbound[tag] = cp
-		} else {
-			oldByInbound[tag] = map[int]panelapi.User{}
-		}
+		oldByInbound[tag] = m.snapshotLocked(tag)
 	}
 	m.mu.Unlock()
 
@@ -193,24 +185,34 @@ func (m *UserManager) ApplyEngineByInbound(engine Engine, usersByInbound map[str
 	}
 
 	if engine != nil {
-		if err := engine.ApplyUsersByInbound(normalizedByInbound, oldByInbound); err != nil {
+		var err error
+		if a, ok := engine.(ContextUserApplier); ok {
+			err = a.ApplyUsersByInboundContext(ctx, normalizedByInbound, oldByInbound)
+		} else {
+			err = engine.ApplyUsersByInbound(normalizedByInbound, oldByInbound)
+		}
+		if err != nil {
 			return err
 		}
 	}
 
-	nextByInbound := make(map[string]map[int]panelapi.User, len(normalizedByInbound))
+	nextByInbound := make(map[string]map[int]struct{}, len(normalizedByInbound))
 	union := make(map[int]panelapi.User)
 	for tag, users := range normalizedByInbound {
-		snapshot := usersByID(users)
-		nextByInbound[tag] = snapshot
-		for id, u := range snapshot {
-			union[id] = u
+		members := make(map[int]struct{}, len(users))
+		nextByInbound[tag] = members
+		for _, u := range users {
+			if u.ID <= 0 {
+				continue
+			}
+			members[u.ID] = struct{}{}
+			union[u.ID] = u
 		}
 	}
 
 	var toClose []*limiterPair
 	m.mu.Lock()
-	m.byInbound = nextByInbound
+	m.inboundMembers = nextByInbound
 	m.users = union
 	m.bySecret = secretsFrom(union)
 	m.byCredential = credentialsFrom(union)
@@ -243,6 +245,7 @@ func (m *UserManager) applyGlobal(users []panelapi.User) error {
 	for _, u := range next {
 		m.updateLimiterLocked(u)
 	}
+	m.inboundMembers = nil
 	m.users = next
 	m.bySecret = secretsFrom(next)
 	m.byCredential = credentialsFrom(next)
@@ -336,9 +339,12 @@ func (m *UserManager) ActiveIDs() map[string]struct{} {
 func (m *UserManager) InboundSnapshot(tag string) map[int]panelapi.User {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := make(map[int]panelapi.User, len(m.byInbound[tag]))
-	for id, u := range m.byInbound[tag] {
-		out[id] = u
+	return m.snapshotLocked(tag)
+}
+func (m *UserManager) snapshotLocked(tag string) map[int]panelapi.User {
+	out := make(map[int]panelapi.User, len(m.inboundMembers[tag]))
+	for id := range m.inboundMembers[tag] {
+		out[id] = m.users[id]
 	}
 	return out
 }
@@ -379,4 +385,31 @@ func (m *UserManager) Limiters(user string) (*counter.RateLimiter, *counter.Rate
 		}
 	}
 	return nodeLim, userLim
+}
+
+func (m *UserManager) SetNodeRate(mbps int) { m.nodeLimit.SetRate(MbpsToBytes(mbps)) }
+
+// Only legacy global snapshots may authenticate without a membership table.
+func (m *UserManager) memberLocked(tag string, id int) bool {
+	if m.inboundMembers == nil {
+		_, ok := m.users[id]
+		return ok
+	}
+	_, ok := m.inboundMembers[tag][id]
+	return ok
+}
+func (m *UserManager) IsActiveOnInbound(tag, rawUser string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.bySecret[rawUser]
+	return ok && m.memberLocked(tag, id)
+}
+func (m *UserManager) AuthenticateCredentialOnInbound(tag, secret string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.byCredential[secret]
+	if !ok || !m.memberLocked(tag, id) {
+		return "", false
+	}
+	return strconv.Itoa(id), true
 }

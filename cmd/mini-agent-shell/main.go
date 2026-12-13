@@ -23,7 +23,7 @@ import (
 	_ "mini-agent-shell/adapter/hysteria"
 	_ "mini-agent-shell/adapter/mita"
 	_ "mini-agent-shell/adapter/singbox"
-	_ "mini-agent-shell/adapter/ssh"
+	"mini-agent-shell/adapter/ssh"
 	_ "mini-agent-shell/adapter/xray"
 	"mini-agent-shell/core"
 	"mini-agent-shell/egress"
@@ -69,10 +69,10 @@ func resolveStateFilePath(flagVal string) string {
 // statsPoller debounces on-demand PollStats calls from /stats queries so rapid
 // local scrapes do not spawn redundant external CLI/API calls.
 type statsPoller struct {
-	mu      sync.Mutex
-	last    time.Time
-	minGap  time.Duration
-	pollFn  func(context.Context) error
+	mu     sync.Mutex
+	last   time.Time
+	minGap time.Duration
+	pollFn func(context.Context) error
 }
 
 func (p *statsPoller) Poll(ctx context.Context) {
@@ -112,10 +112,9 @@ func serveStats(ctx context.Context, listen string, h *core.TrafficHook, poller 
 	if err != nil {
 		return err
 	}
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
+	stopClose := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stopClose()
+	defer ln.Close()
 	log.Println("stats api", listen)
 	for {
 		conn, err := ln.Accept()
@@ -355,9 +354,51 @@ func runXboardGenerateConfig(args []string) int {
 	return 0
 }
 
+func runExportHostKey(args []string) int {
+	fs := flag.NewFlagSet("export-hostkey", flag.ContinueOnError)
+	key := fs.String("key", "", "Ed25519 host key file")
+	publicOnly := fs.Bool("public-only", false, "omit private material")
+	if fs.Parse(args) != nil || *key == "" {
+		fs.Usage()
+		return 2
+	}
+	out, err := ssh.ExportHostKey(*key)
+	if err != nil {
+		log.Print(err)
+		return 1
+	}
+	if *publicOnly {
+		out.PrivateKeyPEM = ""
+	}
+	if err = json.NewEncoder(os.Stdout).Encode(out); err != nil {
+		return 1
+	}
+	return 0
+}
+
+var errReload = errors.New("reload requested")
+
+// One signal receiver lets systemd distinguish an explicit reload from a stop.
+func signalContext(signals <-chan os.Signal) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	go func() {
+		select {
+		case sig := <-signals:
+			if sig == syscall.SIGHUP {
+				cancel(errReload)
+			} else {
+				cancel(nil)
+			}
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { cancel(nil) }
+}
 func main() {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "export-hostkey":
+			os.Exit(runExportHostKey(os.Args[2:]))
 		case "xboard-generate-config":
 			os.Exit(runXboardGenerateConfig(os.Args[2:]))
 		case "capabilities":
@@ -380,7 +421,7 @@ func main() {
 	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
 	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray & singbox; injects $USER for patched mita)")
 	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local read-only stats API listen addr; empty disables; supports unix:/path.sock")
-	stateFile := flag.String("state-file", "", "optional path to persist uncommitted traffic deltas across crashes (disabled by default to keep sidecar stateless)")
+	stateFile := flag.String("state-file", "", "traffic state path (optional in V1, defaults to outbox.json in -state-dir in V2)")
 	users := flag.String("users", "", "local neutral user map json for dynamic protocol users")
 	panelURL := flag.String("panel-url", "", "Panel API base URL; empty disables panel sync")
 	panelToken := flag.String("panel-token", "", "Panel API node token")
@@ -390,7 +431,7 @@ func main() {
 	panelHY2NodeType := flag.String("panel-hy2-node-type", "hysteria", "Panel API secondary HY2 node type")
 	panelEvery := flag.Duration("panel-every", time.Minute, "Panel API sync interval")
 	topologyPath := flag.String("topology", "", "topology json path; enables multi-node mode")
-	topologyAttach := flag.Bool("topology-attach", false, "topology mode: attach to an existing external core config/API without regenerating -config")
+	topologyAttach := flag.Bool("topology-attach", false, "attach to an existing external core and use its base config instead of generating a new one")
 	topologyCert := flag.String("cert", "", "topology mode: TLS certificate path")
 	topologyKey := flag.String("key", "", "topology mode: TLS private key path")
 	nodeRateMbps := flag.Int("node-rate-mbps", 0, "shared node rate limit in Mbps enforced via local SOCKS5 egress proxy; 0 disables")
@@ -404,6 +445,15 @@ func main() {
 	procs := flag.Int("procs", 1, "Go GOMAXPROCS thread limit (0 keeps Go default NumCPU; overridden by GOMAXPROCS env)")
 	memLimitMB := flag.Int("mem-limit-mb", 32, "Go runtime soft memory limit (GOMEMLIMIT) in MiB; 0 disables")
 	gcPercent := flag.Int("gc-percent", 50, "Go GC target percentage (GOGC); 0 keeps Go default")
+	var v2 v2Options
+	flag.BoolVar(&v2.enabled, "panel-v2", false, "use the V2 agent control plane")
+	flag.StringVar(&v2.uid, "agent-uid", "", "V2 agent identity")
+	flag.StringVar(&v2.bootstrap, "bootstrap-token", "", "one-time enrollment token")
+	flag.StringVar(&v2.envFile, "env-file", "", "agent token environment file (defaults to agent.env in state-dir)")
+	flag.StringVar(&v2.dir, "state-dir", ".", "V2 persistent state directory")
+	flag.DurationVar(&v2.retention, "ring-retention", panelapi.DefaultRingRetention, "confirmed traffic retention")
+	flag.DurationVar(&v2.poll, "poll-every", 10*time.Second, "local counter sampling interval")
+	flag.BoolVar(&v2.retry, "retry-topology", false, "clear the topology failure lock at startup")
 	flag.Parse()
 
 	if *procs > 0 && os.Getenv("GOMAXPROCS") == "" {
@@ -430,7 +480,10 @@ func main() {
 		resolvedInboundTag = driver.DefaultInboundTag()
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(signals)
+	ctx, stop := signalContext(signals)
 	defer stop()
 	if err := startRuntimeDebugLogger(ctx, *debugRuntimeLog, *debugRuntimeEvery); err != nil {
 		log.Fatal(err)
@@ -450,6 +503,24 @@ func main() {
 		}()
 	}
 
+	if v2.enabled {
+		v2.driver = driver
+		v2.url = *panelURL
+		v2.token = *panelToken
+		v2.file = resolveStateFilePath(*stateFile)
+		v2.api = *api
+		v2.cert = *topologyCert
+		v2.key = *topologyKey
+		v2.attach = *topologyAttach
+		v2.every = *panelEvery
+		v2.opts = core.AttachOptions{ConfigPath: *config, BinaryPath: *coreBin, APIAddr: *coreAPI, ExecStart: *execStart}
+		v2.egress = egress.Options{ListenAddr: *egressListen, UpstreamURL: *upstream, RequireAuth: true, AllowDynamicUsers: *egressUserPassthrough, AccountDynamicUsers: *egressUserPassthrough}
+		code, err := runV2(ctx, v2)
+		if err != nil {
+			log.Print(err)
+		}
+		os.Exit(code)
+	}
 	var topology panelapi.Topology
 	var topologyNodes []panelapi.NodeSpec
 	configPath := *config
@@ -569,8 +640,18 @@ func main() {
 	}
 	log.Printf("attached to external core=%s inbounds=%v", driver.Name(), discoveredTags)
 
+	// Serialize counter-source reads, including V1 on-demand stats scrapes.
+	var pollMu sync.Mutex
+	pollStats := func(ctx context.Context) error {
+		pollMu.Lock()
+		defer pollMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return engine.PollStats(ctx)
+	}
 	if *api != "" {
-		poller := &statsPoller{minGap: time.Second, pollFn: engine.PollStats}
+		poller := &statsPoller{minGap: time.Second, pollFn: pollStats}
 		go func() {
 			if err := serveStats(ctx, *api, h, poller); err != nil && ctx.Err() == nil {
 				log.Println(err)
@@ -600,10 +681,10 @@ func main() {
 			primary.InboundTag = discoveredTags[0]
 		}
 		if *panelHY2NodeID != "" {
-			panel = panelapi.MultiPanel{Panels: []panelapi.Panel{
-				primary,
-				panelapi.NewClient(*panelURL, *panelToken, *panelHY2NodeID, *panelHY2NodeType),
-			}}
+			dual := []panelapi.NodeSpec{{NodeID: *panelNodeID, NodeType: resolvedNodeType, Tag: resolvedInboundTag}, {NodeID: *panelHY2NodeID, NodeType: *panelHY2NodeType, Tag: "hy2-in"}}
+			panel = newTopologyPanel(*panelURL, *panelToken, dual, func(byNode map[string][]panelapi.User) error {
+				return userManager.ApplyEngineByInbound(engine, groupNodeUsers(dual, byNode))
+			})
 		} else {
 			panel = primary
 		}
@@ -620,40 +701,56 @@ func main() {
 		}
 		syncer = &panelapi.Syncer{
 			Panel:          panel,
-			BeforeSnapshot: engine.PollStats,
+			BeforeSnapshot: pollStats,
 			Snapshot:       h.SnapshotDelta,
 			Commit:         h.CommitSnapshot,
 			PersistPending: persistFn,
-			Users:          newPanelUsersCallback(*topologyPath != "", userManager, h, engine),
+			Users:          newPanelUsersCallback(*topologyPath != "" || *panelHY2NodeID != "", userManager, h, engine),
 			Every:          *panelEvery,
+			PollEvery:      v2.poll,
 		}
 		syncerDone = syncer.Start(ctx)
 	}
 
-	if checkpoint != nil {
-		go func() {
-			ticker := time.NewTicker(10 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if syncer != nil {
-						// Serialize snapshot + persist under syncer.flushMu so a periodic
-						// save can never overwrite a newer post-commit checkpoint (H-02).
-						syncer.SavePending()
-					} else if err := checkpoint.Save(h.SnapshotDelta()); err != nil {
-						log.Printf("periodic checkpoint save warning: %v", err)
-					}
+	if checkpoint != nil && syncer == nil {
+		interval := v2.poll
+		if interval <= 0 {
+			interval = 10 * time.Second
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-ticker.C:
+				if err := pollStats(ctx); err != nil {
+					log.Print(err)
+				}
+				if err := checkpoint.Save(h.SnapshotDelta()); err != nil {
+					log.Print(err)
 				}
 			}
-		}()
+		}
 	}
-
 	<-ctx.Done()
 	if syncerDone != nil {
 		<-syncerDone
+	}
+	if egressSrv != nil {
+		egressSrv.Drain()
+	}
+	if driver.Name() != "ssh" {
+		finalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if err := pollStats(finalCtx); err != nil {
+			log.Printf("final sample: %v", err)
+		}
+		cancel()
+		if syncer != nil {
+			syncer.BeforeSnapshot = nil
+		}
+	}
+	if syncer != nil && driver.Name() != "ssh" {
+		syncer.SavePending()
 	}
 	if err := engine.Close(); err != nil {
 		log.Println(err)
@@ -667,5 +764,8 @@ func main() {
 		cancel()
 	} else if checkpoint != nil {
 		_ = checkpoint.Save(h.SnapshotDelta())
+	}
+	if errors.Is(context.Cause(ctx), errReload) {
+		os.Exit(75)
 	}
 }
