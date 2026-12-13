@@ -477,8 +477,8 @@ while [ $# -gt 0 ]; do
     --topology) need_val "$@"; TOPOLOGY_PATH="$2"; shift 2 ;;
     --topology-attach) TOPOLOGY_ATTACH=1; shift ;;
     --panel-v2) PANEL_V2=1; shift ;;
-    --agent-uid) need_val "$@"; AGENT_UID="$2"; shift 2 ;;
-    --bootstrap-token) need_val "$@"; BOOTSTRAP_TOKEN="$2"; shift 2 ;;
+    --agent-uid) need_val "$@"; AGENT_UID="$2"; PANEL_V2=1; shift 2 ;;
+    --bootstrap-token) need_val "$@"; BOOTSTRAP_TOKEN="$2"; PANEL_V2=1; shift 2 ;;
     --state-dir) need_val "$@"; STATE_DIR="$2"; shift 2 ;;
     --poll-every) need_val "$@"; POLL_EVERY="$2"; shift 2 ;;
     --ring-retention) need_val "$@"; RING_RETENTION="$2"; shift 2 ;;
