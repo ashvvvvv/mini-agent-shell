@@ -11,6 +11,11 @@ import (
 	"strings"
 )
 
+func processAlive(p *os.Process) bool {
+	pid, _ := core.ProcessIdentity(p.Pid)
+	return pid != 0
+}
+
 // Verify ownership as well as port numbers. A different service occupying a
 // candidate port must never make a failed subprocess look healthy.
 func listenersReady(ctx context.Context, c v2Options, want map[listenerKey]string) bool {

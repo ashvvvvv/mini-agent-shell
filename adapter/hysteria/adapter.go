@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -349,8 +348,8 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	activeIDs := make([]string, 0, len(next))
 	activeUsers := make(map[string]panelapi.User, len(next))
 	for _, u := range next {
-		if u.ID > 0 {
-			idStr := strconv.Itoa(u.ID)
+		if u.ID != 0 {
+			idStr := u.Identity()
 			activeIDs = append(activeIDs, idStr)
 			activeUsers[idStr] = u
 		}
@@ -375,10 +374,10 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	if len(old) > 0 {
 		removed, _ := core.UserChanges(old, next)
 		for _, u := range removed {
-			if u.ID <= 0 {
+			if u.ID == 0 {
 				continue
 			}
-			idStr := strconv.Itoa(u.ID)
+			idStr := u.Identity()
 			if newUser, stillActive := activeUsers[idStr]; stillActive {
 				// H-01: Credential rotation (same panel ID, changed UUID/password).
 				// Ignore display-Name-only edits because Hysteria 2 authenticates

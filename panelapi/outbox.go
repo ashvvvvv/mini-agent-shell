@@ -81,6 +81,17 @@ func randomID(prefix string) string {
 func freshState(uid string) OutboxState {
 	return OutboxState{Version: 2, AgentUID: uid, Epoch: randomID("e_"), NextSeq: 1, Pending: PendingTraffic{}}
 }
+func pendingKey(key string) (base string, node int, outbound int64, ok bool) {
+	base, suffix, tagged := strings.Cut(key, "@")
+	protocol, raw, _ := strings.Cut(base, ":")
+	node, err := strconv.Atoi(raw)
+	ok = err == nil && node > 0 && protocol != ""
+	if tagged {
+		outbound, err = strconv.ParseInt(suffix, 10, 64)
+		ok = ok && err == nil && outbound > 0
+	}
+	return
+}
 func (s OutboxState) valid() bool {
 	if s.Version != 2 || s.Epoch == "" || s.LastAckedSeq < 0 || s.NextSeq < 1 || s.LastAckedSeq > 0 && s.LastAckedHash == "" {
 		return false
@@ -101,9 +112,7 @@ func (s OutboxState) valid() bool {
 		}
 	}
 	for key, items := range s.Pending {
-		protocol, raw, ok := strings.Cut(key, ":")
-		id, err := strconv.Atoi(raw)
-		if !ok || protocol == "" || err != nil || id <= 0 {
+		if _, _, _, ok := pendingKey(key); !ok {
 			return false
 		}
 		for uid, counts := range items {
@@ -248,18 +257,19 @@ func (o *Outbox) Freeze() error {
 		return nil
 	}
 	p := TrafficV2Payload{SchemaVersion: 2, AgentUID: s.AgentUID, Epoch: s.Epoch, Seq: s.NextSeq, Mode: "normal", TopologyRev: s.PendingRev, PanelGeneration: s.PanelGeneration}
-	keys := slices.Sorted(maps.Keys(s.Pending))
-	for _, key := range keys {
-		_, id, ok := strings.Cut(key, ":")
-		n, err := strconv.Atoi(id)
-		if err != nil || !ok || n <= 0 {
+	keys := make([]string, 0, len(s.Pending))
+	for key, items := range s.Pending {
+		base, n, ob, ok := pendingKey(key)
+		if !ok {
 			return fmt.Errorf("invalid pending node key")
 		}
-		for uid, v := range s.Pending[key] {
-			p.Items = append(p.Items, TrafficV2Item{NodeID: n, UserID: uid, U: v[0], D: v[1]})
+		keys = append(keys, base)
+		for uid, v := range items {
+			p.Items = append(p.Items, TrafficV2Item{NodeID: n, OutboundID: ob, UserID: uid, U: v[0], D: v[1]})
 		}
 	}
-	f, err := freezeBatch(p, keys)
+	slices.Sort(keys)
+	f, err := freezeBatch(p, slices.Compact(keys))
 	if err != nil {
 		return err
 	}
@@ -275,7 +285,8 @@ func (o *Outbox) HasForeignOrOldHandoffItems(active map[string]struct{}, rev int
 		return true
 	}
 	for key := range s.Pending {
-		if _, ok := active[key]; !ok {
+		base, _, _ := strings.Cut(key, "@")
+		if _, ok := active[base]; !ok {
 			return true
 		}
 	}
@@ -284,7 +295,8 @@ func (o *Outbox) HasForeignOrOldHandoffItems(active map[string]struct{}, rev int
 			return true
 		}
 		for _, key := range f.NodeKeys {
-			if _, ok := active[key]; !ok {
+			base, _, _ := strings.Cut(key, "@")
+			if _, ok := active[base]; !ok {
 				return true
 			}
 		}

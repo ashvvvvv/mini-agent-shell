@@ -1,6 +1,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -473,7 +474,7 @@ func OutboundIRFromNodeSpec(node panelapi.NodeSpec) OutboundIR {
 		Protocol:   "shadowsocks",
 		Server:     node.Outbound.Server,
 		Port:       node.Outbound.ServerPort,
-		Method:     node.Outbound.Method,
+		Method:     cmp.Or(node.Outbound.Method, node.Outbound.Cipher),
 		Password:   node.Outbound.Password,
 		Plugin:     node.Outbound.Plugin,
 		PluginOpts: node.Outbound.PluginOpts,
@@ -560,6 +561,8 @@ func BuildTopologyConfigIR(topology panelapi.Topology, nodeConfigs map[string]pa
 			outbounds = append(outbounds, OutboundIRFromNodeSpec(node))
 		case "socks5", "socks":
 			outbounds = append(outbounds, Socks5OutboundIRFromNodeSpec(node))
+		default:
+			return ConfigIR{}, fmt.Errorf("outbound %q requires a V2 companion", node.Outbound.Type)
 		}
 		routes = append(routes, RouteRuleIR{
 			InboundTag:  node.InboundTag(),

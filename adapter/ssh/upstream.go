@@ -2,32 +2,19 @@ package ssh
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
-	"net/url"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
+
+	"mini-agent-shell/egress"
 )
 
-const (
-	dialUpstreamTimeout = 10 * time.Second
-
-	socks5Version      = 0x05
-	socks5AuthNoAuth   = 0x00
-	socks5AuthUserPass = 0x02
-	socks5UserPassVer  = 0x01
-	socks5CmdConnect   = 0x01
-	socks5AtypIPv4     = 0x01
-	socks5AtypDomain   = 0x03
-	socks5AtypIPv6     = 0x04
-	socks5RepSuccess   = 0x00
-)
+const dialUpstreamTimeout = 10 * time.Second
 
 var errProhibitedTarget = errors.New("prohibited private or loopback target address")
 
@@ -58,36 +45,7 @@ func parseSSHUpstream(raw string) (sshUpstreamDialer, error) {
 			},
 		}, nil
 	}
-	u, err := url.Parse(v)
-	if err != nil {
-		return nil, fmt.Errorf("invalid upstream url %q: %w", raw, err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "socks5" && scheme != "socks5h" {
-		return nil, fmt.Errorf("unsupported upstream scheme %q (supported: direct, socks5://, socks5h://)", u.Scheme)
-	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("upstream %q missing host:port", raw)
-	}
-	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil || host == "" || portStr == "" {
-		return nil, fmt.Errorf("upstream %q requires explicit host:port", raw)
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil || p <= 0 || p > 65535 {
-		return nil, fmt.Errorf("upstream %q has invalid port %q", raw, portStr)
-	}
-	var user, pass string
-	if u.User != nil {
-		user = u.User.Username()
-		pass, _ = u.User.Password()
-	}
-	return &socks5SSHUpstream{
-		addr:   net.JoinHostPort(host, strconv.Itoa(p)),
-		user:   user,
-		pass:   pass,
-		dialer: net.Dialer{Timeout: dialUpstreamTimeout},
-	}, nil
+	return egress.ParseUpstream(v)
 }
 
 // validateClientTarget validates the client's RFC 4254 direct-tcpip destination
@@ -166,157 +124,4 @@ type directSSHUpstream struct {
 
 func (d *directSSHUpstream) DialTCP(ctx context.Context, dstHost string, dstPort int) (net.Conn, error) {
 	return d.dialer.DialContext(ctx, "tcp", net.JoinHostPort(dstHost, strconv.Itoa(dstPort)))
-}
-
-type socks5SSHUpstream struct {
-	addr   string
-	user   string
-	pass   string
-	dialer net.Dialer
-}
-
-func (u *socks5SSHUpstream) DialTCP(ctx context.Context, dstHost string, dstPort int) (net.Conn, error) {
-	conn, err := u.dialer.DialContext(ctx, "tcp", u.addr)
-	if err != nil {
-		return nil, err
-	}
-	if dl, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(dl)
-	} else {
-		_ = conn.SetDeadline(time.Now().Add(dialUpstreamTimeout))
-	}
-
-	if u.user != "" || u.pass != "" {
-		if _, err := conn.Write([]byte{socks5Version, 0x02, socks5AuthNoAuth, socks5AuthUserPass}); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-	} else {
-		if _, err := conn.Write([]byte{socks5Version, 0x01, socks5AuthNoAuth}); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-	}
-
-	var methodResp [2]byte
-	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if methodResp[0] != socks5Version {
-		_ = conn.Close()
-		return nil, fmt.Errorf("upstream socks5 invalid version %d", methodResp[0])
-	}
-	switch methodResp[1] {
-	case socks5AuthNoAuth:
-	case socks5AuthUserPass:
-		if len(u.user) > 255 || len(u.pass) > 255 {
-			_ = conn.Close()
-			return nil, fmt.Errorf("upstream socks5 credentials exceed 255 bytes")
-		}
-		authBuf := make([]byte, 0, 3+len(u.user)+len(u.pass))
-		authBuf = append(authBuf, socks5UserPassVer, byte(len(u.user)))
-		authBuf = append(authBuf, u.user...)
-		authBuf = append(authBuf, byte(len(u.pass)))
-		authBuf = append(authBuf, u.pass...)
-		if _, err := conn.Write(authBuf); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		var authResp [2]byte
-		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		if authResp[1] != 0x00 {
-			_ = conn.Close()
-			return nil, fmt.Errorf("upstream socks5 authentication failed (status=%d)", authResp[1])
-		}
-	default:
-		_ = conn.Close()
-		return nil, fmt.Errorf("upstream socks5 rejected auth methods (0x%02x)", methodResp[1])
-	}
-
-	if err := writeSocks5Connect(conn, dstHost, dstPort); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := readSocks5ConnectReply(conn); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	_ = conn.SetDeadline(time.Time{})
-	return conn, nil
-}
-
-func writeSocks5Connect(w io.Writer, host string, port int) error {
-	var buf [300]byte
-	buf[0] = socks5Version
-	buf[1] = socks5CmdConnect
-	buf[2] = 0x00
-	off := 3
-
-	ipCandidate := host
-	if idx := strings.IndexByte(ipCandidate, '%'); idx >= 0 {
-		ipCandidate = ipCandidate[:idx]
-	}
-	if addr, err := netip.ParseAddr(ipCandidate); err == nil {
-		u := addr.Unmap()
-		if u.Is4() {
-			ip4 := u.As4()
-			buf[off] = socks5AtypIPv4
-			copy(buf[off+1:off+5], ip4[:])
-			off += 5
-		} else {
-			ip16 := u.As16()
-			buf[off] = socks5AtypIPv6
-			copy(buf[off+1:off+17], ip16[:])
-			off += 17
-		}
-	} else {
-		if len(host) > 255 {
-			return fmt.Errorf("socks5 domain too long: %d", len(host))
-		}
-		buf[off] = socks5AtypDomain
-		buf[off+1] = byte(len(host))
-		copy(buf[off+2:off+2+len(host)], host)
-		off += 2 + len(host)
-	}
-	binary.BigEndian.PutUint16(buf[off:off+2], uint16(port))
-	off += 2
-	_, err := w.Write(buf[:off])
-	return err
-}
-
-func readSocks5ConnectReply(r io.Reader) error {
-	var hdr [4]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return err
-	}
-	if hdr[0] != socks5Version {
-		return fmt.Errorf("upstream socks5 invalid reply version %d", hdr[0])
-	}
-	if hdr[1] != socks5RepSuccess {
-		return fmt.Errorf("upstream socks5 connect failed (reply=%d)", hdr[1])
-	}
-	switch hdr[3] {
-	case socks5AtypIPv4:
-		var discard [6]byte
-		_, err := io.ReadFull(r, discard[:])
-		return err
-	case socks5AtypIPv6:
-		var discard [18]byte
-		_, err := io.ReadFull(r, discard[:])
-		return err
-	case socks5AtypDomain:
-		var dlen [1]byte
-		if _, err := io.ReadFull(r, dlen[:]); err != nil {
-			return err
-		}
-		discard := make([]byte, int(dlen[0])+2)
-		_, err := io.ReadFull(r, discard)
-		return err
-	default:
-		return fmt.Errorf("upstream socks5 unsupported reply atyp %d", hdr[3])
-	}
 }

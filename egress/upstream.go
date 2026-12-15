@@ -27,7 +27,7 @@ type udpTargetRelay interface {
 
 // ParseUpstream builds either a direct dialer (empty / "direct") or a pure-stdlib
 // chained SOCKS5 upstream dialer ("socks5://[user:pass@]host:port" or "socks5h://...").
-func parseUpstream(raw string) (upstreamDialer, error) {
+func ParseUpstream(raw string) (upstreamDialer, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" || strings.EqualFold(v, "direct") {
 		return &directUpstream{dialer: net.Dialer{Timeout: 10 * time.Second}}, nil
@@ -44,7 +44,8 @@ func parseUpstream(raw string) (upstreamDialer, error) {
 		return nil, fmt.Errorf("upstream %q missing host:port", raw)
 	}
 	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil || host == "" || portStr == "" {
+	port, portErr := strconv.Atoi(portStr)
+	if err != nil || host == "" || portErr != nil || port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("upstream %q requires explicit host:port", raw)
 	}
 	var user, pass string

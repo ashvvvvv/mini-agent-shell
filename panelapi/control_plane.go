@@ -247,11 +247,12 @@ type TrafficV2Payload struct {
 }
 
 type TrafficV2Item struct {
-	ItemKey string `json:"item_key"`
-	NodeID  int    `json:"node_id"`
-	UserID  int    `json:"user_id"`
-	U       int64  `json:"u"`
-	D       int64  `json:"d"`
+	ItemKey    string `json:"item_key"`
+	NodeID     int    `json:"node_id"`
+	OutboundID int64  `json:"outbound_id,omitempty"`
+	UserID     int    `json:"user_id"`
+	U          int64  `json:"u"`
+	D          int64  `json:"d"`
 }
 
 type TrafficV2Response struct {
@@ -319,7 +320,11 @@ func FreezeTrafficV2Payload(p TrafficV2Payload) ([]byte, string, error) {
 	p.Items = slices.Clone(p.Items)
 	for i, it := range p.Items {
 		if it.ItemKey == "" {
-			p.Items[i].ItemKey = fmt.Sprintf("%d:%d", it.NodeID, it.UserID)
+			if it.OutboundID > 0 {
+				p.Items[i].ItemKey = fmt.Sprintf("%d@%d:%d", it.NodeID, it.OutboundID, it.UserID)
+			} else {
+				p.Items[i].ItemKey = fmt.Sprintf("%d:%d", it.NodeID, it.UserID)
+			}
 		}
 	}
 	slices.SortFunc(p.Items, func(a, b TrafficV2Item) int { return strings.Compare(a.ItemKey, b.ItemKey) })

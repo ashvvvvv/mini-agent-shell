@@ -45,6 +45,30 @@ type hysteriaConfigMeta struct {
 	IsJSON      bool
 }
 
+// AttachedEgress reads the fixed credentials of an already-running daemon.
+// Engine.Start still verifies its auth callback and ACL against the bound proxy.
+func AttachedEgress(path, listen string) (string, string, string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", "", err
+	}
+	meta, err := parseHysteriaConfig(raw)
+	if err != nil {
+		return "", "", "", err
+	}
+	for _, ob := range meta.Outbounds {
+		host, port, err := net.SplitHostPort(ob.Socks5Addr)
+		if err != nil || !(net.ParseIP(host).IsLoopback() || host == "localhost") || listen != "" && normalizeDialAddr(listen) != ob.Socks5Addr {
+			continue
+		}
+		n, _ := strconv.Atoi(port)
+		if ok, _ := meta.HasVerifiedSocks5Egress(path, host, n, ob.Socks5Username, ob.Socks5Password); ok && ob.Socks5Username != "" && ob.Socks5Password != "" {
+			return ob.Socks5Addr, ob.Socks5Username, ob.Socks5Password, nil
+		}
+	}
+	return "", "", "", fmt.Errorf("attached hysteria requires an authenticated default loopback SOCKS5 outbound")
+}
+
 // HasVerifiedSocks5Egress verifies that the Hysteria 2 config both defines a
 // socks5 outbound matching (host, port, user, pass) AND routes traffic to it
 // either as the default first outbound or via an active `<name>(all)` rule in

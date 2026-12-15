@@ -246,7 +246,7 @@ func resolveMieruUsername(u panelapi.User) string {
 	if u.ID > 0 {
 		idStr = strconv.Itoa(u.ID)
 	}
-	if u.Name != "" && u.Name != idStr {
+	if u.ID >= 0 && u.Name != "" && u.Name != idStr {
 		return u.Name
 	}
 	if u.UUID != "" {

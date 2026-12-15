@@ -24,14 +24,36 @@ type NodeSpec struct {
 }
 
 type OutboundSpec struct {
-	Type       string `json:"type"`
-	Server     string `json:"server,omitempty"`
-	ServerPort int    `json:"server_port,omitempty"`
-	Username   string `json:"username,omitempty"`
-	Method     string `json:"method,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Plugin     string `json:"plugin,omitempty"`
-	PluginOpts string `json:"plugin_opts,omitempty"`
+	ID            int64              `json:"id,omitempty"`
+	Type          string             `json:"type"`
+	Server        string             `json:"server,omitempty"`
+	ServerPort    int                `json:"server_port,omitempty"`
+	Username      string             `json:"username,omitempty"`
+	Method        string             `json:"method,omitempty"`
+	Password      string             `json:"password,omitempty"`
+	Plugin        string             `json:"plugin,omitempty"`
+	PluginOpts    string             `json:"plugin_opts,omitempty"`
+	UUID          string             `json:"uuid,omitempty"`
+	Flow          string             `json:"flow,omitempty"`
+	Network       string             `json:"network,omitempty"`
+	Security      string             `json:"security,omitempty"`
+	ServerName    string             `json:"server_name,omitempty"`
+	AllowInsecure bool               `json:"allow_insecure,omitempty"`
+	ALPN          []string           `json:"alpn,omitempty"`
+	Fingerprint   string             `json:"fingerprint,omitempty"`
+	PublicKey     string             `json:"public_key,omitempty"`
+	ShortID       string             `json:"short_id,omitempty"`
+	Path          string             `json:"path,omitempty"`
+	Host          string             `json:"host,omitempty"`
+	ServiceName   string             `json:"service_name,omitempty"`
+	UpMbps        int                `json:"up_mbps,omitempty"`
+	DownMbps      int                `json:"down_mbps,omitempty"`
+	Obfs          string             `json:"obfs,omitempty"`
+	ObfsPassword  string             `json:"obfs_password,omitempty"`
+	Cipher        string             `json:"cipher,omitempty"`
+	PortBindings  []MieruPortBinding `json:"port_bindings,omitempty"`
+	MTU           int                `json:"mtu,omitempty"`
+	Multiplex     string             `json:"multiplex,omitempty"`
 }
 
 func LoadTopology(path string) (Topology, error) {
@@ -143,21 +165,30 @@ func (t Topology) ValidateAllowEmpty() error {
 			return fmt.Errorf("duplicate outbound tag %q", node.OutboundTag())
 		}
 		seenOutboundTags[node.OutboundTag()] = struct{}{}
-		switch strings.ToLower(strings.TrimSpace(node.Outbound.Type)) {
-		case "direct":
-		case "shadowsocks", "ss":
-			if node.Outbound.Server == "" || node.Outbound.ServerPort <= 0 || node.Outbound.ServerPort > 65535 || node.Outbound.Method == "" || node.Outbound.Password == "" {
-				return fmt.Errorf("nodes[%d] shadowsocks outbound requires server, valid server_port, method and password", i)
-			}
-		case "socks5", "socks":
-			if strings.TrimSpace(node.Outbound.Server) == "" || node.Outbound.ServerPort <= 0 || node.Outbound.ServerPort > 65535 {
-				return fmt.Errorf("nodes[%d] socks5 outbound requires server and valid server_port", i)
-			}
-		default:
-			return fmt.Errorf("nodes[%d] outbound type %q is unsupported", i, node.Outbound.Type)
+		if !node.Outbound.valid() {
+			return fmt.Errorf("nodes[%d] invalid or unsupported %q outbound", i, node.Outbound.Type)
 		}
 	}
 	return nil
+}
+
+func (o OutboundSpec) valid() bool {
+	if o.Security != "" && o.Security != "none" && o.Security != "tls" && o.Security != "reality" {
+		return false
+	}
+	server := strings.TrimSpace(o.Server) != ""
+	endpoint := server && o.ServerPort > 0 && o.ServerPort <= 65535
+	switch strings.ToLower(strings.TrimSpace(o.Type)) {
+	case "direct":
+		return true
+	case "shadowsocks", "ss":
+		return endpoint && (o.Method != "" || o.Cipher != "") && o.Password != ""
+	case "socks5", "socks", "vless", "hysteria", "hysteria2", "hy2", "trojan", "anytls", "tuic", "vmess":
+		return endpoint
+	case "mieru":
+		return endpoint || server && len(o.PortBindings) > 0
+	}
+	return false
 }
 
 func (n NodeSpec) PanelNodeType() string {

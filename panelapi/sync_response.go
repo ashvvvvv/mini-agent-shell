@@ -1,9 +1,12 @@
 package panelapi
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,18 +31,41 @@ type SyncResponse struct {
 }
 
 type SyncNode struct {
-	NodeID      string          `json:"node_id"`
-	NodeType    string          `json:"node_type"`
-	Tag         string          `json:"tag"`
-	Listen      string          `json:"listen"`
-	ServerPort  int             `json:"server_port,omitempty"`
-	OutboundRef string          `json:"outbound_ref"`
-	UserIDs     []int           `json:"user_ids"`
-	VLESS       *VLESSConfig    `json:"vless,omitempty"`
-	Hysteria    *HysteriaConfig `json:"hysteria,omitempty"`
-	Mieru       *MieruConfig    `json:"mieru,omitempty"`
-	AnyTLS      *AnyTLSConfig   `json:"anytls,omitempty"`
-	SSH         *SSHConfig      `json:"ssh,omitempty"`
+	NodeID         string          `json:"node_id"`
+	NodeType       string          `json:"node_type"`
+	Tag            string          `json:"tag"`
+	Listen         string          `json:"listen"`
+	ServerPort     int             `json:"server_port,omitempty"`
+	OutboundRef    string          `json:"outbound_ref"`
+	ExtraOutbounds []string        `json:"extra_outbounds,omitempty"`
+	ChainLinks     []ChainLink     `json:"chain_links,omitempty"`
+	RelayUUID      string          `json:"relay_uuid,omitempty"`
+	UserIDs        []int           `json:"user_ids"`
+	VLESS          *VLESSConfig    `json:"vless,omitempty"`
+	Hysteria       *HysteriaConfig `json:"hysteria,omitempty"`
+	Mieru          *MieruConfig    `json:"mieru,omitempty"`
+	AnyTLS         *AnyTLSConfig   `json:"anytls,omitempty"`
+	SSH            *SSHConfig      `json:"ssh,omitempty"`
+}
+
+type ChainLink struct {
+	UserID      int    `json:"user_id"`
+	OutboundRef string `json:"outbound_ref"`
+}
+
+func ChainUUID(baseUUID string, outboundID int64) string {
+	if outboundID <= 0 || baseUUID == "" {
+		return baseUUID
+	}
+	sum := sha256.Sum256([]byte("xb-chain-v1:" + strings.ToLower(strings.TrimSpace(baseUUID)) + ":" + strconv.FormatInt(outboundID, 10)))
+	b := sum[:16]
+	b[6] = b[6]&0x0f | 0x80
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+func (n SyncNode) allowsOutbound(ref string) bool {
+	return ref == "direct" || ref == n.OutboundRef || slices.Contains(n.ExtraOutbounds, ref)
 }
 
 type VLESSConfig struct {
@@ -136,6 +162,16 @@ func (s SyncResponse) resolve() (Topology, map[int]User, error) {
 			}
 			seen[id] = true
 		}
+		for _, ref := range n.ExtraOutbounds {
+			if ob, ok := s.Outbounds[ref]; ref != "direct" && (ref == "" || !ok || !ob.valid()) {
+				return t, nil, fmt.Errorf("node %s invalid extra outbound %q", n.Key(), ref)
+			}
+		}
+		for _, link := range n.ChainLinks {
+			if !seen[link.UserID] || !n.allowsOutbound(link.OutboundRef) {
+				return t, nil, fmt.Errorf("node %s invalid chain link for user %d", n.Key(), link.UserID)
+			}
+		}
 		t.Nodes = append(t.Nodes, spec)
 	}
 	return t, users, t.ValidateAllowEmpty()
@@ -147,9 +183,32 @@ func (s SyncResponse) ResolveUsersByInbound() (map[string][]User, error) {
 	}
 	out := make(map[string][]User, len(s.Nodes))
 	for _, n := range s.Nodes {
-		list := make([]User, 0, len(n.UserIDs))
+		list := make([]User, 0, len(n.UserIDs)+len(n.ChainLinks))
 		for _, id := range n.UserIDs {
-			list = append(list, users[id])
+			u := users[id]
+			u.OutboundRef = n.OutboundRef
+			if n.OutboundRef != "direct" {
+				u.OutboundID = s.Outbounds[n.OutboundRef].ID
+			}
+			list = append(list, u)
+		}
+		for _, link := range n.ChainLinks {
+			ob := s.Outbounds[link.OutboundRef].ID
+			secret := ChainUUID(users[link.UserID].UUID, ob)
+			// With no distinct credential the base login keeps its default route.
+			if ob <= 0 || secret == "" {
+				continue
+			}
+			if link.OutboundRef == "direct" {
+				ob = 0 // a derivation ID for direct is never billable
+			}
+			// Stable across link reorderings. Reserve -1 for the internal relay.
+			sum := sha256.Sum256([]byte(secret))
+			id := -2 - int(binary.BigEndian.Uint64(sum[:])%math.MaxInt)
+			list = append(list, User{ID: id, BaseID: link.UserID, UUID: secret, Password: secret, Name: secret, OutboundRef: link.OutboundRef, OutboundID: ob})
+		}
+		if n.RelayUUID != "" {
+			list = append(list, User{ID: -1, UUID: n.RelayUUID, Password: n.RelayUUID, Name: "__relay__", OutboundRef: n.OutboundRef})
 		}
 		out[n.InboundTag()] = list
 	}

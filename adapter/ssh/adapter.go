@@ -277,6 +277,7 @@ type Engine struct {
 	opts      core.AttachOptions
 	hook      *core.TrafficHook
 	customCfg *Config
+	routes    map[string]sshUpstreamDialer
 
 	mu           sync.Mutex
 	started      bool
@@ -292,8 +293,17 @@ type Engine struct {
 var _ core.Engine = (*Engine)(nil)
 
 func NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (*Engine, error) {
+	routes := make(map[string]sshUpstreamDialer, len(opts.Upstreams))
+	for ref, raw := range opts.Upstreams {
+		up, err := parseSSHUpstream(raw)
+		if err != nil {
+			return nil, err
+		}
+		routes[ref] = up
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{
+		routes:   routes,
 		opts:     opts,
 		hook:     hook,
 		inbounds: make(map[string]*inboundRuntime),
@@ -614,8 +624,21 @@ func (e *Engine) handleDirectTCPIP(inl *inboundRuntime, sess *sshSession, authed
 		return
 	}
 
+	up, tag := inl.upstream, inl.cfg.Tag
+	if len(e.routes) > 0 {
+		id, ref, ob, relay, ok := e.hook.Users().ResolveRoute(tag, authedUser)
+		up = e.routes[ref]
+		if !ok || up == nil {
+			_ = newChannel.Reject(gossh.Prohibited, "unavailable egress route")
+			return
+		}
+		tag, authedUser = core.TrafficTag(tag, ob), strconv.Itoa(id)
+		if relay {
+			authedUser = "__relay__"
+		}
+	}
 	dialCtx, cancel := context.WithTimeout(e.ctx, dialUpstreamTimeout)
-	upConn, err := inl.upstream.DialTCP(dialCtx, dstHost, dstPort)
+	upConn, err := up.DialTCP(dialCtx, dstHost, dstPort)
 	cancel()
 	if err != nil {
 		if errors.Is(err, errProhibitedTarget) {
@@ -647,7 +670,7 @@ func (e *Engine) handleDirectTCPIP(inl *inboundRuntime, sess *sshSession, authed
 		remoteAddr: sess.conn.RemoteAddr(),
 	}
 	if e.hook != nil {
-		clientConn = e.hook.WrapConn(clientConn, inl.cfg.Tag, authedUser)
+		clientConn = e.hook.WrapConn(clientConn, tag, authedUser)
 	}
 
 	var wg sync.WaitGroup

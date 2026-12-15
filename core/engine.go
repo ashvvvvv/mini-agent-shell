@@ -6,6 +6,7 @@ import (
 	"net"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -37,6 +38,7 @@ type AttachOptions struct {
 	// StartupContext bounds external API discovery for a candidate.
 	StartupContext   context.Context
 	LocalRelays      []LocalRelay
+	Upstreams        map[string]string       // V2 native SSH routes by outbound reference
 	ManagedArgs      []string                // V2 generated configuration, launched directly without a shell
 	ConfigPath       string                  // Optional base core config path; empty = inspect live running core in attach mode
 	BinaryPath       string                  // Path to host official binary (e.g. "mita", "/usr/bin/mita", "xray")
@@ -231,6 +233,13 @@ func (h *TrafficHook) tc(tag string) *counter.TrafficCounter {
 	c := counter.NewTrafficCounter()
 	v, _ := h.byInbound.LoadOrStore(tag, c)
 	return v.(*counter.TrafficCounter)
+}
+
+func TrafficTag(tag string, outboundID int64) string {
+	if outboundID > 0 {
+		return tag + "@" + strconv.FormatInt(outboundID, 10)
+	}
+	return tag
 }
 
 // Storage returns the atomic TrafficStorage for (inboundTag, resolvedUser).

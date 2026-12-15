@@ -20,7 +20,6 @@ import (
 	"syscall"
 	"time"
 
-	_ "mini-agent-shell/adapter/hysteria"
 	_ "mini-agent-shell/adapter/mita"
 	_ "mini-agent-shell/adapter/singbox"
 	"mini-agent-shell/adapter/ssh"

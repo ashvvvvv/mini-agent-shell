@@ -20,6 +20,21 @@ import (
 	"mini-agent-shell/panelapi"
 )
 
+func TestAttachReusesStaticSocksCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := []byte(`{"outbounds":[{"name":"loop","type":"socks5","socks5":{"addr":"127.0.0.1:11800","username":"front","password":"shared"}}]}`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	addr, user, pass, err := AttachedEgress(path, "")
+	if err != nil || addr != "127.0.0.1:11800" || user != "front" || pass != "shared" {
+		t.Fatal(addr, user, err)
+	}
+	if _, _, _, err = AttachedEgress(path, "127.0.0.1:11801"); err == nil {
+		t.Fatal("ignored configured listener")
+	}
+}
+
 func reserveFreeLocalAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

@@ -1,16 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"net"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -18,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"mini-agent-shell/adapter/hysteria"
 	"mini-agent-shell/core"
 	"mini-agent-shell/egress"
 	"mini-agent-shell/panelapi"
@@ -40,6 +38,7 @@ type v2Runtime struct {
 	active               panelapi.SyncResponse
 	engine               core.Engine
 	proxy                *egress.Server
+	companions           []*companion
 	users                *core.UserManager
 	hook                 *core.TrafficHook
 	reseed               bool
@@ -165,6 +164,12 @@ func (r *v2Runtime) render(ctx context.Context, v panelapi.SyncResponse, plan *r
 	}
 	c := r.cfg
 	name := c.driver.Name()
+	for i := range t.Nodes {
+		t.Nodes[i].Outbound = panelapi.OutboundSpec{Type: "direct"}
+	}
+	if err = validateChains(c, v); err != nil {
+		return nil, err
+	}
 	if err = core.ValidateTopologyCapabilities(t, c.driver.Capabilities()); err != nil {
 		return nil, err
 	}
@@ -178,11 +183,8 @@ func (r *v2Runtime) render(ctx context.Context, v panelapi.SyncResponse, plan *r
 	if err != nil {
 		return nil, err
 	}
-	if useProxy(c, v) {
-		if err = plan.prepare(c, t); err != nil {
-			return nil, err
-		}
-		ir.LocalRelays = plan.relays
+	if err = plan.prepare(v); err != nil {
+		return nil, err
 	}
 	// Dynamic egress rules must precede all forwarding rules in the core.
 	if (name == "xray" || name == "singbox") && useProxy(c, v) {
@@ -194,83 +196,37 @@ func (r *v2Runtime) render(ctx context.Context, v panelapi.SyncResponse, plan *r
 		return nil, err
 	}
 	if name == "singbox" {
-		bin := c.opts.BinaryPath
-		if bin == "" {
-			bin = "sing-box"
-		}
-		tmp, err := core.WriteTempFilePreservingMeta(filepath.Join(c.dir, "check.json"), ".check-*.json", data)
-		if err != nil {
-			return nil, err
-		}
-		defer os.Remove(tmp)
-		if err = exec.CommandContext(ctx, bin, "check", "-c", tmp).Run(); err != nil {
-			return nil, fmt.Errorf("sing-box check: %w", err)
+		err = checkSingbox(ctx, cmp.Or(c.opts.BinaryPath, "sing-box"), c.dir, data)
+	}
+	return data, err
+}
+func dynamicUsers(c v2Options) bool {
+	name := c.driver.Name()
+	return name == "xray" || name == "singbox" || name == "mita" && c.egress.AllowDynamicUsers
+}
+func validateChains(c v2Options, v panelapi.SyncResponse) error {
+	if c.driver.Name() != "ssh" && !dynamicUsers(c) {
+		for _, n := range v.Nodes {
+			if len(n.ChainLinks) != 0 {
+				return fmt.Errorf("%s chain_links require dynamic egress user passthrough", c.driver.Name())
+			}
 		}
 	}
-	return data, nil
+	return nil
 }
 func useProxy(c v2Options, v panelapi.SyncResponse) bool {
 	if c.driver.Name() == "ssh" {
 		return false
 	}
-	// Xray can account for native Shadowsocks outbounds with its stats API.
-	if c.attach && c.driver.Name() == "xray" {
+	if c.driver.Name() == "hysteria" && c.attach && c.egress.ListenAddr == "" && v.Agent.NodeRateMbps == 0 {
 		for _, n := range v.Nodes {
-			if t := strings.ToLower(strings.TrimSpace(v.Outbounds[n.OutboundRef].Type)); t == "ss" || t == "shadowsocks" {
-				return false
+			if n.OutboundRef != "direct" || len(n.ChainLinks) != 0 || n.RelayUUID != "" {
+				return true
 			}
 		}
-	}
-	if c.driver.Name() == "hysteria" && c.attach && c.egress.ListenAddr == "" && v.Agent.NodeRateMbps == 0 && v.Nodes[0].OutboundRef == "direct" {
 		return false
 	}
 	return true
-}
-
-type routingPlan struct {
-	routes map[string]string
-	relays []core.LocalRelay
-}
-
-// Native outbound protocols stay in the official core. The loopback relay is
-// scoped to one route and excluded from user management and traffic accounting.
-func (p *routingPlan) prepare(c v2Options, t panelapi.Topology) error {
-	p.routes = make(map[string]string, len(t.Nodes))
-	var reserved []net.Listener
-	defer func() {
-		for _, ln := range reserved {
-			ln.Close()
-		}
-	}()
-	for _, n := range t.Nodes {
-		ob := n.Outbound
-		switch strings.ToLower(strings.TrimSpace(ob.Type)) {
-		case "direct":
-			p.routes[n.InboundTag()] = "direct"
-			continue
-		case "ss", "shadowsocks":
-			if c.attach {
-				return fmt.Errorf("native outbound relay needs a generated configuration")
-			}
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				return err
-			}
-			reserved = append(reserved, ln)
-			relay := core.LocalRelay{Tag: "relay-" + rand.Text(), Port: ln.Addr().(*net.TCPAddr).Port, Username: rand.Text(), Password: rand.Text(), OutboundTag: n.OutboundTag()}
-			p.relays = append(p.relays, relay)
-			ob = panelapi.OutboundSpec{Server: "127.0.0.1", ServerPort: relay.Port, Username: relay.Username, Password: relay.Password}
-		case "socks", "socks5":
-		default:
-			return fmt.Errorf("unsupported local egress route")
-		}
-		u := url.URL{Scheme: "socks5", Host: net.JoinHostPort(ob.Server, strconv.Itoa(ob.ServerPort))}
-		if ob.Username != "" || ob.Password != "" {
-			u.User = url.UserPassword(ob.Username, ob.Password)
-		}
-		p.routes[n.InboundTag()] = u.String()
-	}
-	return nil
 }
 
 func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err error) {
@@ -282,7 +238,6 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 		return err
 	}
 	c := r.cfg
-	c.opts.LocalRelays = plan.relays
 	opts := c.opts
 	opts.StartupContext = ctx
 	if len(v.Nodes) == 0 {
@@ -303,6 +258,16 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 			r.closeData()
 		}
 	}()
+	// Resolve the attached frontend before its namesake companion appears.
+	if c.attach && c.driver.Name() == "singbox" && len(plan.children) > 0 {
+		c.managedPID, _ = core.ExternalProcessIdentity(0, cmp.Or(opts.BinaryPath, "sing-box"))
+	}
+	for _, child := range plan.children {
+		if err = child.start(ctx, c.dir); err != nil {
+			return err
+		}
+		r.companions = append(r.companions, child)
+	}
 	if len(v.Nodes) == 1 {
 		opts.InboundTag = v.Nodes[0].InboundTag()
 	}
@@ -315,18 +280,24 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 	if useProxy(c, v) {
 		eg := c.egress
 		eg.InboundTag = opts.InboundTag
-		if c.driver.Name() == "singbox" || c.driver.Name() == "xray" && len(v.Nodes) > 1 {
-			eg.AllowDynamicUsers = true
-			eg.AccountDynamicUsers = true
+		eg.AllowDynamicUsers = dynamicUsers(c)
+		eg.AccountDynamicUsers = eg.AllowDynamicUsers
+		if c.attach && c.driver.Name() == "hysteria" && !opts.HasStartCommand() && opts.ConfigPath != "" {
+			eg.ListenAddr, eg.Username, eg.Password, err = hysteria.AttachedEgress(opts.ConfigPath, eg.ListenAddr)
+			if err != nil {
+				return err
+			}
 		}
 		r.proxy, err = egress.StartServer(eg, r.hook)
 		if err != nil {
 			return err
 		}
-		if err = r.proxy.SetInboundUpstreams(plan.routes); err != nil {
+		if err = r.proxy.SetUpstreams(plan.routes, plan.defaults); err != nil {
 			return err
 		}
 		opts.EgressProxy = r.proxy.Endpoint()
+	} else if c.driver.Name() == "ssh" {
+		opts.Upstreams = plan.routes
 	}
 	r.engine, err = c.driver.NewEngine(opts, r.hook)
 	if err != nil {
@@ -368,9 +339,9 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 				return fmt.Errorf("missing managed core process")
 			}
 		}
-		if err = probeListeners(ctx, c, v); err != nil {
-			return err
-		}
+	}
+	if err = probeListeners(ctx, c, v, r.companions...); err != nil {
+		return err
 	}
 	if err = r.engine.PollStats(ctx); err != nil {
 		return err
@@ -391,6 +362,10 @@ func (r *v2Runtime) closeData() {
 		_ = r.engine.Close()
 		r.engine = nil
 	}
+	for _, child := range r.companions {
+		child.close()
+	}
+	r.companions = nil
 }
 func (r *v2Runtime) boot(ctx context.Context) error {
 	v, err := r.slots.Candidate()
@@ -424,6 +399,10 @@ func (r *v2Runtime) boot(ctx context.Context) error {
 	// including when the panel is unreachable immediately after a restart.
 	if applyCandidateUsers {
 		if next, changed := mergeHot(good, v); changed {
+			// A static single-inbound fallback must still accept revocations.
+			if validateChains(r.cfg, next) != nil {
+				next.Nodes[0].ChainLinks = nil
+			}
 			if err = r.slots.SaveHot(next); err != nil {
 				return err
 			}
@@ -465,6 +444,12 @@ func (r *v2Runtime) applyHot(ctx context.Context, v panelapi.SyncResponse) error
 	if !changed {
 		return nil
 	}
+	if err := validateChains(r.cfg, next); err != nil {
+		if r.active.TopologyRev == v.TopologyRev && r.active.TopologyDigest == v.TopologyDigest {
+			return err
+		}
+		next.Nodes[0].ChainLinks = nil
+	}
 	users, err := next.ResolveUsersByInbound()
 	if err != nil {
 		return err
@@ -487,17 +472,23 @@ func mergeHot(old, v panelapi.SyncResponse) (panelapi.SyncResponse, bool) {
 	next.SyncInterval = v.SyncInterval
 	next.PushInterval = v.PushInterval
 	next.Users = v.Users
-	byKey := make(map[string][]int, len(v.Nodes))
+	byKey := make(map[string]panelapi.SyncNode, len(v.Nodes))
 	for _, n := range v.Nodes {
-		byKey[n.Key()] = n.UserIDs
+		byKey[n.Key()] = n
 	}
 	changed := !slices.Equal(old.Users, next.Users) || next.UsersRev != old.UsersRev || next.Agent.NodeRateMbps != old.Agent.NodeRateMbps || next.SyncInterval != old.SyncInterval || next.PushInterval != old.PushInterval
 	for i, n := range old.Nodes {
-		ids := byKey[n.Key()]
-		if !slices.Equal(ids, n.UserIDs) {
+		incoming := byKey[n.Key()]
+		links := incoming.ChainLinks
+		if old.TopologyRev != v.TopologyRev || old.TopologyDigest != v.TopologyDigest {
+			links = slices.DeleteFunc(slices.Clone(links), func(link panelapi.ChainLink) bool {
+				return link.OutboundRef != n.OutboundRef && !slices.Contains(n.ExtraOutbounds, link.OutboundRef)
+			})
+		}
+		if !slices.Equal(incoming.UserIDs, n.UserIDs) || !slices.Equal(links, n.ChainLinks) {
 			changed = true
 		}
-		next.Nodes[i].UserIDs = ids
+		next.Nodes[i].UserIDs, next.Nodes[i].ChainLinks = incoming.UserIDs, links
 	}
 	return next, changed
 }
@@ -632,18 +623,34 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 		}
 	}
 	pending := panelapi.PendingTraffic{}
-	tags := make(map[string]string, len(r.active.Nodes))
+	tags := make(map[string]panelapi.SyncNode, len(r.active.Nodes))
 	for _, n := range r.active.Nodes {
-		tags[n.InboundTag()] = n.Key()
+		tags[n.InboundTag()] = n
 	}
 	for tag, items := range snapshot {
-		key, ok := tags[tag]
+		inbound, suffix, tagged := strings.Cut(tag, "@")
+		n, ok := tags[inbound]
 		if !ok {
 			return fmt.Errorf("unmapped traffic inbound %q", tag)
 		}
-		dst := make(map[int][2]int64, len(items))
+		key := n.Key()
+		if tagged {
+			key += "@" + suffix
+		} else if n.OutboundRef != "direct" && !dynamicUsers(r.cfg) && r.cfg.driver.Name() != "ssh" {
+			// Static frontends report untagged cumulative counters. For dynamic
+			// sessions the absence of a suffix already means a free route.
+			key = core.TrafficTag(key, r.active.Outbounds[n.OutboundRef].ID)
+		}
+		dst := pending[key]
+		if dst == nil {
+			dst = make(map[int][2]int64, len(items))
+		}
 		for raw, v := range items {
-			id, err := strconv.Atoi(r.users.Resolve(raw))
+			identity := r.users.Resolve(raw)
+			if identity == "__relay__" {
+				continue
+			}
+			id, err := strconv.Atoi(identity)
 			if err != nil || id <= 0 {
 				return fmt.Errorf("unmapped traffic identity on %q", tag)
 			}

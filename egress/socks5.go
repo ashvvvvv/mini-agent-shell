@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"runtime"
 	"strconv"
@@ -86,24 +87,25 @@ type Options struct {
 //   - Dynamic per-UUID auth, accounting, bidirectional rate limiting & instant kick
 //   - Direct or chained SOCKS5 upstream forwarding (TCP + UDP)
 type Server struct {
-	opts             Options
-	hook             *core.TrafficHook
-	upstreamMu       sync.RWMutex
-	defaultUpstream  upstreamDialer
-	inboundUpstreams map[string]upstreamDialer
-	ln               net.Listener
-	host             string
-	port             int
-	username         string
-	password         string
-	inboundTag       atomic.Value // stores string; allows updating discovered tag after engine.Start()
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
+	opts            Options
+	hook            *core.TrafficHook
+	upstreamMu      sync.RWMutex
+	defaultUpstream upstreamDialer
+	upstreams       map[string]upstreamDialer
+	defaults        map[string]string
+	ln              net.Listener
+	host            string
+	port            int
+	username        string
+	password        string
+	inboundTag      atomic.Value // stores string; allows updating discovered tag after engine.Start()
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
 }
 
 func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
-	up, err := parseUpstream(opts.UpstreamURL)
+	up, err := ParseUpstream(opts.UpstreamURL)
 	if err != nil {
 		return nil, err
 	}
@@ -161,16 +163,25 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 
 // SetInboundUpstreams swaps all routes only after every URL parses.
 func (s *Server) SetInboundUpstreams(routes map[string]string) error {
+	return s.SetUpstreams(routes, nil)
+}
+
+func (s *Server) SetUpstreams(routes, defaults map[string]string) error {
 	next := make(map[string]upstreamDialer, len(routes))
 	for tag, raw := range routes {
-		up, err := parseUpstream(raw)
+		up, err := ParseUpstream(raw)
 		if err != nil || tag == "" {
 			return fmt.Errorf("invalid inbound upstream for %q", tag)
 		}
 		next[tag] = up
 	}
+	for tag, ref := range defaults {
+		if next[ref] == nil {
+			return fmt.Errorf("unknown upstream for %q", tag)
+		}
+	}
 	s.upstreamMu.Lock()
-	s.inboundUpstreams = next
+	s.upstreams, s.defaults = next, maps.Clone(defaults)
 	s.upstreamMu.Unlock()
 	return nil
 }
@@ -180,7 +191,10 @@ func (s *Server) upstreamFor(tag string) upstreamDialer {
 	}
 	s.upstreamMu.RLock()
 	defer s.upstreamMu.RUnlock()
-	if u := s.inboundUpstreams[tag]; u != nil {
+	if ref := s.defaults[tag]; ref != "" {
+		tag = ref
+	}
+	if u := s.upstreams[tag]; u != nil {
 		return u
 	}
 	return s.defaultUpstream
@@ -250,9 +264,10 @@ func (s *Server) acceptLoop() {
 }
 
 type authIdentity struct {
-	rawUser         string
-	inboundOverride string
-	isDynamic       bool
+	rawUser    string
+	storageTag string
+	upstream   upstreamDialer
+	isDynamic  bool
 }
 
 // splitDynamicIdentity splits an optional "<inboundTag>|<rawUser>" username
@@ -285,6 +300,9 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 
+	if ident.upstream == nil {
+		ident.upstream = s.upstreamFor("")
+	}
 	switch cmd {
 	case socks5CmdConnect:
 		s.handleConnect(conn, ident, dstHost, dstPort)
@@ -380,11 +398,28 @@ func (s *Server) authenticateUserPass(conn net.Conn) (authIdentity, error) {
 		if tag == "" {
 			tag = s.defaultInboundTag()
 		}
-		if (tag != "" && s.hook.Users().IsActiveOnInbound(tag, rawUser)) || (tag == "" && s.hook.Users().IsActive(rawUser)) {
+		id, ref, ob, relay, ok := s.hook.Users().ResolveRoute(tag, rawUser)
+		if ok {
+			var up upstreamDialer
+			if ref == "" {
+				up = s.upstreamFor(tag)
+			} else {
+				s.upstreamMu.RLock()
+				up = s.upstreams[ref]
+				s.upstreamMu.RUnlock()
+				if up == nil {
+					_, _ = conn.Write([]byte{socks5UserPassVersion, 0x01})
+					return authIdentity{}, fmt.Errorf("unavailable egress route")
+				}
+			}
 			if _, err := conn.Write([]byte{socks5UserPassVersion, 0x00}); err != nil {
 				return authIdentity{}, err
 			}
-			return authIdentity{rawUser: rawUser, inboundOverride: inOverride, isDynamic: true}, nil
+			user := strconv.Itoa(id)
+			if relay {
+				user = "__relay__"
+			}
+			return authIdentity{rawUser: user, storageTag: core.TrafficTag(tag, ob), upstream: up, isDynamic: true}, nil
 		}
 	}
 
@@ -482,9 +517,9 @@ func (s *Server) sessionControls(ident authIdentity) (storage *counter.TrafficSt
 
 	shouldCount := (ident.isDynamic && s.opts.AccountDynamicUsers) || (!ident.isDynamic && s.opts.AccountTraffic && ident.rawUser != "")
 	if shouldCount {
-		tag := s.defaultInboundTag()
-		if ident.inboundOverride != "" {
-			tag = ident.inboundOverride
+		tag := ident.storageTag
+		if tag == "" {
+			tag = s.defaultInboundTag()
 		}
 		storage = s.hook.Storage(tag, ident.rawUser)
 	}
@@ -493,7 +528,7 @@ func (s *Server) sessionControls(ident authIdentity) (storage *counter.TrafficSt
 
 func (s *Server) handleConnect(clientConn net.Conn, ident authIdentity, dstHost string, dstPort int) {
 	dialCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-	target, err := s.upstreamFor(ident.inboundOverride).DialTCP(dialCtx, dstHost, dstPort)
+	target, err := ident.upstream.DialTCP(dialCtx, dstHost, dstPort)
 	cancel()
 	if err != nil {
 		rep := byte(socks5RepHostUnreachable)
@@ -640,7 +675,7 @@ func (s *Server) handleUDPAssociate(ctrlConn net.Conn, ident authIdentity) {
 	_ = clientUDP.SetReadBuffer(1 << 20)
 	_ = clientUDP.SetWriteBuffer(1 << 20)
 
-	remoteRelay, err := s.upstreamFor(ident.inboundOverride).OpenUDP(s.ctx)
+	remoteRelay, err := ident.upstream.OpenUDP(s.ctx)
 	if err != nil {
 		_ = writeSocks5Reply(ctrlConn, socks5RepServerFailure, net.IPv4zero, 0)
 		return

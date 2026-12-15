@@ -460,7 +460,7 @@ func TestV2GeneratedAndAttachedCommands(t *testing.T) {
 		}
 	}
 }
-func TestV2XrayNativeOutboundAccounting(t *testing.T) {
+func TestV2XraySeparateOutboundAccounting(t *testing.T) {
 	c := testOptions(t, "xray")
 	c.opts.APIAddr = "127.0.0.1:10085"
 	r, err := newV2(t.Context(), c)
@@ -470,30 +470,22 @@ func TestV2XrayNativeOutboundAccounting(t *testing.T) {
 	v.Nodes[0].OutboundRef = "hop"
 	v.Nodes[0].VLESS = &panelapi.VLESSConfig{Network: "tcp", Decryption: "none", Reality: &panelapi.RealityConfig{ServerName: "board.example.com", PrivateKey: "sample"}}
 	v.Outbounds = map[string]panelapi.OutboundSpec{"hop": {Type: "shadowsocks", Method: "aes-128-gcm", Server: "198.51.100.10", ServerPort: 8388, Password: "sample"}}
-	var plan routingPlan
-	b, err := r.render(t.Context(), v, &plan)
-	must(t, err)
-	var config struct {
-		Inbounds []struct {
-			Tag, Listen, Protocol string
-			Port                  int
+	for _, attach := range []bool{false, true} {
+		r.cfg.attach = attach
+		var plan routingPlan
+		b, err := r.render(t.Context(), v, &plan)
+		must(t, err)
+		var config struct {
+			Inbounds []struct{ Protocol string }
+			Routing  struct{ Rules []object }
 		}
-		Routing struct {
-			Rules []struct {
-				InboundTag  []string
-				OutboundTag string
-			}
+		must(t, json.Unmarshal(b, &config))
+		if len(config.Inbounds) != 1 || config.Inbounds[0].Protocol != "vless" || len(config.Routing.Rules) != 0 || strings.Contains(string(b), "198.51.100.10") {
+			t.Fatal("outbound leaked into front core", string(b))
 		}
-	}
-	must(t, json.Unmarshal(b, &config))
-	if len(config.Inbounds) != 2 || len(config.Routing.Rules) != 1 || len(plan.relays) != 1 {
-		t.Fatal("missing relay")
-	}
-	relay := plan.relays[0]
-	in := config.Inbounds[1]
-	rule := config.Routing.Rules[0]
-	if in.Listen != "127.0.0.1" || in.Protocol != "socks" || in.Tag != relay.Tag || in.Port != relay.Port || len(rule.InboundTag) != 1 || rule.InboundTag[0] != relay.Tag || rule.OutboundTag != "node-vless-41-out" || !strings.Contains(plan.routes["vless-41-in"], relay.Password) {
-		t.Fatal("incorrect relay scope")
+		if !useProxy(r.cfg, v) || !dynamicUsers(r.cfg) || len(plan.children) != 1 || plan.defaults["vless-41-in"] != "hop" || !strings.HasPrefix(plan.routes["hop"], "socks5://hop:") {
+			t.Fatal("missing companion route", attach)
+		}
 	}
 }
 

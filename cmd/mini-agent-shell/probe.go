@@ -15,11 +15,8 @@ type listenerKey struct {
 	port    int
 }
 
-func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse) error {
+func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse, children ...*companion) error {
 	want := map[listenerKey]string{}
-	for _, relay := range c.opts.LocalRelays {
-		want[listenerKey{"tcp", relay.Port}] = "127.0.0.1"
-	}
 	for _, n := range v.Nodes {
 		host := n.Listen
 		if host == "" || net.ParseIP(host).IsUnspecified() {
@@ -45,7 +42,25 @@ func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse) e
 		}
 	}
 	for {
-		if listenersReady(ctx, c, want) {
+		ready := c.driver.Name() == "ssh" || listenersReady(ctx, c, want)
+		for _, child := range children {
+			p := child.cmd.Process
+			if !processAlive(p) {
+				return fmt.Errorf("%s companion exited during startup", child.name)
+			}
+			owner := c
+			owner.managedPID = p.Pid
+			if ready && listenersReady(ctx, owner, map[listenerKey]string{{"tcp", child.port}: "127.0.0.1"}) {
+				var d net.Dialer
+				conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(child.port)))
+				if err == nil {
+					conn.Close()
+					continue
+				}
+			}
+			ready = false
+		}
+		if ready {
 			return nil
 		}
 		select {

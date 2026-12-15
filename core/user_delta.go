@@ -8,7 +8,7 @@ import "mini-agent-shell/panelapi"
 func UserChanges(old map[int]panelapi.User, next []panelapi.User) (removed, added []panelapi.User) {
 	nextByID := make(map[int]panelapi.User, len(next))
 	for _, user := range next {
-		if user.ID > 0 {
+		if user.ID != 0 {
 			nextByID[user.ID] = user
 		}
 	}
