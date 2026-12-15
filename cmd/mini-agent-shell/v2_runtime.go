@@ -230,7 +230,7 @@ func useProxy(c v2Options, v panelapi.SyncResponse) bool {
 }
 
 func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var plan routingPlan
 	data, err := r.render(ctx, v, &plan)

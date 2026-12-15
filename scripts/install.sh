@@ -37,6 +37,7 @@ CONFIG_DIR="/etc/mini-agent-shell"
 MODE="install"
 VERSION="latest"
 FROM_SOURCE=0
+SKIP_DOWNLOAD=0
 PURGE_BINARY=0
 SERVICE_NAME=""
 
@@ -69,6 +70,7 @@ UPSTREAM=""
 STATE_FILE=""
 PROCS="1"
 MEM_LIMIT_MB="32"
+CGROUP_MEM_MAX=""
 GC_PERCENT="50"
 EXTRA_ARGS=""
 
@@ -344,6 +346,14 @@ install_service() {
   exec_cmd+=" -procs ${PROCS} -mem-limit-mb ${MEM_LIMIT_MB} -gc-percent ${GC_PERCENT}"
   [ -n "$EXTRA_ARGS" ] && exec_cmd+=" ${EXTRA_ARGS}"
 
+  local cgroup_mem_max="${CGROUP_MEM_MAX}"
+  if [ -z "$cgroup_mem_max" ]; then
+    if [ "$PANEL_V2" -eq 1 ] || [ -n "$EXEC_START" ]; then
+      cgroup_mem_max="256M"
+    else
+      cgroup_mem_max="64M"
+    fi
+  fi
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"
   local part_of_line=""
   if [ "$CORE" = "xray" ] && [ -z "$EXEC_START" ] && { [ "$PANEL_V2" -eq 0 ] || [ "$TOPOLOGY_ATTACH" -eq 1 ]; }; then
@@ -364,6 +374,7 @@ EOF
 [Service]
 Type=simple
 WorkingDirectory=${CONFIG_DIR}
+Environment=XDG_CACHE_HOME=/tmp
 EnvironmentFile=${env_file}
 ExecStart=${exec_cmd}
 RuntimeDirectory=${SERVICE_NAME}
@@ -374,7 +385,7 @@ RestartSec=2
 RestartForceExitStatus=75
 KillMode=control-group
 LimitNOFILE=65535
-MemoryMax=64M
+MemoryMax=${cgroup_mem_max}
 NoNewPrivileges=true
 ProtectHome=true
 ProtectSystem=full
@@ -465,6 +476,7 @@ while [ $# -gt 0 ]; do
     --uninstall) MODE="uninstall"; shift ;;
     --purge-binary) PURGE_BINARY=1; shift ;;
     --from-source) FROM_SOURCE=1; shift ;;
+    --skip-download) SKIP_DOWNLOAD=1; shift ;;
     --version) need_val "$@"; VERSION="$2"; shift 2 ;;
     --repo) need_val "$@"; REPO="$2"; shift 2 ;;
     --service-name) need_val "$@"; SERVICE_NAME="$2"; shift 2 ;;
@@ -497,6 +509,7 @@ while [ $# -gt 0 ]; do
     --state-file) need_val "$@"; STATE_FILE="$2"; shift 2 ;;
     --procs) need_val "$@"; PROCS="$2"; shift 2 ;;
     --mem-limit-mb) need_val "$@"; MEM_LIMIT_MB="$2"; shift 2 ;;
+    --cgroup-mem-max) need_val "$@"; CGROUP_MEM_MAX="$2"; shift 2 ;;
     --gc-percent) need_val "$@"; GC_PERCENT="$2"; shift 2 ;;
     --extra-args) need_val "$@"; EXTRA_ARGS="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -520,8 +533,12 @@ case "$MODE" in
     uninstall_service
     ;;
   install)
-    arch="$(detect_arch)"
-    download_binary "$arch"
+    if [ "$SKIP_DOWNLOAD" -eq 0 ]; then
+      arch="$(detect_arch)"
+      download_binary "$arch"
+    else
+      [ -x "$BIN_PATH" ] || die "--skip-download set, but ${BIN_PATH} is missing or not executable"
+    fi
     install_service
     ;;
 esac

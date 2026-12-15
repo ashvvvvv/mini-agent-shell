@@ -154,7 +154,9 @@ func mieruConfig(ref, password string, port int, o panelapi.OutboundSpec) object
 	var bindings []object
 	for _, b := range o.PortBindings {
 		entry := object{"protocol": strings.ToUpper(cmp.Or(b.Protocol, "TCP"))}
-		if b.PortRange != "" {
+		if p, err := strconv.Atoi(strings.TrimSpace(b.PortRange)); err == nil && p > 0 {
+			entry["port"] = p
+		} else if b.PortRange != "" {
 			entry["portRange"] = b.PortRange
 		} else {
 			entry["port"] = b.Port
