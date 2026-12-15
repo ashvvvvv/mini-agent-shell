@@ -22,8 +22,6 @@
 
 打 `v*` tag 时 Actions 会发布 `linux/amd64` 和 `linux/arm64` 静态二进制以及 `SHA256SUMS.txt`。[scripts/install.sh](scripts/install.sh) 默认下载最新版本并校验 SHA256（拉不到或传 `--from-source` 时用本机 Go 编译），把 `PANEL_TOKEN` 写入权限 `0600` 的 `/etc/mini-agent-shell/<service>.env`，并注册带 `MemoryMax=64M` 的 systemd 服务。
 
-> 注：`-core ssh` 目前在 `main` 分支，尚未包含在 `v0.1.4` 预编译包里；用 SSH 适配器时请加 `--from-source` 或手动编译。
-
 ```bash
 # 只安装或更新二进制到 /usr/local/bin/mini-agent-shell
 curl -fsSL https://raw.githubusercontent.com/ashvvvvv/mini-agent-shell/main/scripts/install.sh \
@@ -55,21 +53,6 @@ git clone https://github.com/ashvvvvv/mini-agent-shell.git && cd mini-agent-shel
 ./mini-agent-shell adapters
 ./mini-agent-shell capabilities -core xray
 ```
-
-## V2 控制面
-
-默认保留 V1。启用 V2 时，每个实例使用独立、持久、仅服务用户可读写的状态目录。拓扑槽和生成的配置可能包含私钥。首次启动可通过环境变量 `BOOTSTRAP_TOKEN` 或 `-bootstrap-token` 提供一次性入网码。换取正式凭据后，进程会原子更新 `-env-file` 的 `PANEL_TOKEN`。已有正式凭据时直接使用。
-
-```bash
-mini-agent-shell -panel-v2 -core ssh -agent-uid example-01 \
-  -panel-url https://agent.example.com -state-dir /var/lib/mini-agent-shell \
-  -env-file /etc/mini-agent-shell/agent.env -poll-every 10s -ring-retention 72h
-```
-
-- 通过进程管理器运行。收到新拓扑或 `SIGHUP` 后，进程完成末次采样、持久化和有时限的推送，再以 `75` 退出。重启时验证候选配置和监听，成功后晋升，失败则回退。`-retry-topology` 可单次清除失败锁，避免把它写入长期启动参数。`nodes: []` 关闭业务服务，继续对账和接收新配置。
-- 默认由外壳生成配置并直接启动 Xray、sing-box 或 Hysteria。`-exec-start` 可覆盖命令。Mita 通过现有守护进程的 CLI 加载配置。使用现有内核时加 `-topology-attach`，确保宿主机配置与面板的标签、监听和出站一致。生成模式下 Xray 和 sing-box 将 Shadowsocks 出站交给本机内核的独立认证回环入口处理。Attach 模式下 sing-box 无法自动创建该入口。依赖宿主机原生出站的连接不经过外壳限速器。
-- SSH 存量节点使用 `-key` 指定原有私钥路径。面板下发的每入站 Ed25519 私钥优先。核对指纹可运行 `mini-agent-shell export-hostkey --key /etc/mini-agent-shell/ssh_host_ed25519_key --public-only`。去掉 `--public-only` 会在标准输出中包含私钥，仅用于安全的离线迁移。
-- V2 默认使用状态目录下的 `outbox.json`。本地采样目标为 10 秒，实际窗口见停机日志。确认历史保存在 `.acked-ring.jsonl`，默认保留 72 小时。缺口超窗时，`/traffic/recover` 请求携带可恢复序号，面板须在事务内处置这些序号。客户端以匹配的 `recovery_id` 和 `new_epoch` 回执完成迁移。封存代缺口也沿用该换代流程。冲突隔离文件和重放产生的计费差异需要独立核账。
 
 ## 各内核用法
 
@@ -187,7 +170,7 @@ mini-agent-shell xboard-generate-config \
   --core ssh --panel-url https://panel.example.com --panel-token YOUR_TOKEN \
   --panel-node-id 41 --out /etc/mini-agent-shell/ssh.json
 
-# 启动（如通过 install.sh 安装，目前请加 --from-source）
+# 启动
 mini-agent-shell \
   -core ssh -config /etc/mini-agent-shell/ssh.json \
   -panel-url https://panel.example.com -panel-token YOUR_TOKEN -panel-node-id 41
@@ -270,6 +253,24 @@ curl --unix-socket /run/mini-agent-shell-xray/stats.sock "http://localhost/stats
 - `SINGBOX_SERVICE` / `SINGBOX_PID_FILE` / `SINGBOX_RELOAD_CMD`：自定义 `sing-box` 重载目标
 - `SINGBOX_ALLOW_UNACCOUNTED=1`：关闭 `sing-box` 默认强制的本地 SOCKS5 计费代理
 - `HYSTERIA_AUTH_LISTEN` / `HYSTERIA_API_SECRET` / `HYSTERIA_TRUST_EXTERNAL_AUTH`：覆盖 Hysteria 回调地址、密钥或跳过静态配置校验
+
+## 进阶：V2 控制面（非 Xboard / V2Board 专用）
+
+> 注：常规 **Xboard / V2Board（UniProxy V1）** 用户请忽略本节，无需传 `-panel-v2`，直接按上方各内核用法传入 `-panel-url` / `-panel-token` / `-panel-node-id`（或 `-topology`）即可，默认完全保持 V1 模式。
+
+启用 `-panel-v2` 时，每个实例使用独立、持久、仅服务用户可读写的状态目录。首次启动可通过环境变量 `BOOTSTRAP_TOKEN` 或 `-bootstrap-token` 提供一次性入网码，换取正式凭据后进程会原子更新 `-env-file` 的 `PANEL_TOKEN`。
+
+```bash
+mini-agent-shell -panel-v2 -core xray -topology-attach -egress-user-passthrough \
+  -agent-uid example-01 -panel-url https://agent.example.com \
+  -state-dir /var/lib/mini-agent-shell -env-file /etc/mini-agent-shell/agent.env \
+  -poll-every 10s -ring-retention 72h
+```
+
+- 通过进程管理器运行。收到新拓扑或 `SIGHUP` 后，进程完成末次采样、持久化和有时限的推送，再以 `75` 退出。重启时验证候选配置和监听，成功后晋升，失败则回退。`-retry-topology` 可单次清除失败锁，避免把它写入长期启动参数。`nodes: []` 关闭业务服务，继续对账和接收新配置。
+- 默认由外壳生成配置并直接启动 Xray、sing-box 或 Hysteria（`-exec-start` 可覆盖命令，Mita 通过现有守护进程 CLI 加载配置）；接管宿主机现有内核时加 `-topology-attach`。当面板下发跨协议出站目录时，外壳按需拉起回环出站伴生进程（可通过 `MINI_AGENT_SINGBOX_OUT_BIN`、`MINI_AGENT_MIERU_BIN` 指定伴生二进制路径）。
+- SSH 存量节点使用 `-key` 指定原有私钥路径，面板下发的每入站 Ed25519 私钥优先；核对公钥指纹可运行 `mini-agent-shell export-hostkey --key /etc/mini-agent-shell/ssh_host_ed25519_key --public-only`。
+- V2 默认使用状态目录下的 `outbox.json` 与 `.acked-ring.jsonl`（默认保留 72 小时）保障幂等上报与超窗对账恢复。
 
 ## 开发与测试
 
