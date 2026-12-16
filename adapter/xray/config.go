@@ -207,7 +207,7 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 		streamSettings["tlsSettings"] = tlsSettings
 	}
 
-	return map[string]any{
+	obj := map[string]any{
 		"tag":            tag,
 		"listen":         listen,
 		"port":           in.Port,
@@ -219,7 +219,37 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 			"destOverride": []string{"http", "tls", "quic"},
 			"routeOnly":    true,
 		},
-	}, nil
+	}
+	if len(in.CoreOverride) > 0 {
+		clean, err := core.SanitizeCoreOverride(in.CoreOverride)
+		if err != nil {
+			return nil, err
+		}
+		var overrideHasFlow bool
+		if os, ok := clean["settings"].(map[string]any); ok {
+			_, overrideHasFlow = os["flow"]
+		}
+		obj = core.DeepMergeMap(obj, clean)
+		st, _ := obj["settings"].(map[string]any)
+		if st == nil {
+			st = map[string]any{}
+		}
+		if ss, ok := obj["streamSettings"].(map[string]any); ok {
+			if netName, _ := ss["network"].(string); !isVisionCapableNetwork(netName) && !overrideHasFlow {
+				delete(st, "flow")
+			}
+		}
+		st["clients"] = []any{}
+		if dec, _ := st["decryption"].(string); strings.TrimSpace(dec) == "" {
+			st["decryption"] = decryption
+		}
+		obj["settings"] = st
+		obj["tag"] = tag
+		obj["listen"] = listen
+		obj["port"] = in.Port
+		obj["protocol"] = "vless"
+	}
+	return obj, nil
 }
 
 func marshalOutboundsIR(outbounds []core.OutboundIR, finalTag string) ([]map[string]any, error) {

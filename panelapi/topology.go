@@ -16,11 +16,13 @@ type Topology struct {
 }
 
 type NodeSpec struct {
-	NodeID   string       `json:"node_id"`
-	NodeType string       `json:"node_type"`
-	Tag      string       `json:"tag,omitempty"`
-	Listen   string       `json:"listen,omitempty"`
-	Outbound OutboundSpec `json:"outbound"`
+	NodeID       string         `json:"node_id"`
+	NodeType     string         `json:"node_type"`
+	Core         string         `json:"core,omitempty"`
+	Tag          string         `json:"tag,omitempty"`
+	Listen       string         `json:"listen,omitempty"`
+	Outbound     OutboundSpec   `json:"outbound"`
+	CoreOverride map[string]any `json:"core_override,omitempty"`
 }
 
 type OutboundSpec struct {

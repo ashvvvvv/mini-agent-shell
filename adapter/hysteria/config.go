@@ -282,6 +282,33 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 			},
 		}
 	}
+	if len(hy2In.CoreOverride) > 0 {
+		clean, err := core.SanitizeCoreOverride(hy2In.CoreOverride)
+		if err != nil {
+			return nil, err
+		}
+		root = core.DeepMergeMap(root, clean)
+		delete(root, "outbounds")
+		delete(root, "acl")
+		root["listen"] = listen
+		root["auth"] = map[string]any{
+			"type": "http",
+			"http": map[string]any{
+				"url": "http://" + defaultAuthListen + defaultAuthPath,
+			},
+		}
+		root["trafficStats"] = map[string]any{
+			"listen": statsListen,
+			"secret": secret,
+		}
+		tlsMap, _ := root["tls"].(map[string]any)
+		if tlsMap == nil {
+			tlsMap = map[string]any{}
+		}
+		tlsMap["cert"] = hy2In.TLS.CertPath
+		tlsMap["key"] = hy2In.TLS.KeyPath
+		root["tls"] = tlsMap
+	}
 
 	return json.MarshalIndent(root, "", "  ")
 }

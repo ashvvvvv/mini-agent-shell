@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -30,6 +31,81 @@ type v2Options struct {
 	opts                                                           core.AttachOptions
 	egress                                                         egress.Options
 }
+type renderedGroup struct {
+	driver     core.Driver
+	nodes      []panelapi.SyncNode
+	configPath string
+	data       []byte
+}
+
+type engineSlot struct {
+	driver         core.Driver
+	nodes          []panelapi.SyncNode
+	engine         core.Engine
+	proxy          *egress.Server
+	binaryPath     string
+	managedPID     int
+	hasManagedArgs bool
+}
+
+type multiEngine []engineSlot
+
+func (m multiEngine) Start() error { return nil }
+func (m multiEngine) Close() error {
+	var err error
+	for _, s := range m {
+		if s.engine != nil {
+			err = errors.Join(err, s.engine.Close())
+		}
+	}
+	return err
+}
+func (m multiEngine) InboundTags() []string {
+	var tags []string
+	for _, s := range m {
+		if s.engine != nil {
+			tags = append(tags, s.engine.InboundTags()...)
+		}
+	}
+	return tags
+}
+func (m multiEngine) ApplyUsersByInbound(next map[string][]panelapi.User, old map[string]map[int]panelapi.User) error {
+	return m.ApplyUsersByInboundContext(context.Background(), next, old)
+}
+func (m multiEngine) ApplyUsersByInboundContext(ctx context.Context, next map[string][]panelapi.User, old map[string]map[int]panelapi.User) error {
+	for _, s := range m {
+		if s.engine == nil {
+			continue
+		}
+		var err error
+		if a, ok := s.engine.(core.ContextUserApplier); ok {
+			err = a.ApplyUsersByInboundContext(ctx, next, old)
+		} else {
+			err = s.engine.ApplyUsersByInbound(next, old)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func (m multiEngine) PollStats(ctx context.Context) error {
+	var err error
+	for _, s := range m {
+		if s.engine != nil && s.driver.Name() != "ssh" {
+			err = errors.Join(err, s.engine.PollStats(ctx))
+		}
+	}
+	return err
+}
+
+var stopManagedMitaFn = func(ctx context.Context, bin string) {
+	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(cmdCtx, bin, "stop").Run()
+	_ = exec.CommandContext(cmdCtx, "systemctl", "stop", "mita.service").Run()
+}
+
 type v2Runtime struct {
 	cfg                  v2Options
 	client               *panelapi.ControlPlaneClient
@@ -38,6 +114,7 @@ type v2Runtime struct {
 	active               panelapi.SyncResponse
 	engine               core.Engine
 	proxy                *egress.Server
+	engines              []engineSlot
 	companions           []*companion
 	users                *core.UserManager
 	hook                 *core.TrafficHook
@@ -147,11 +224,79 @@ func newV2(ctx context.Context, c v2Options) (*v2Runtime, error) {
 		}
 	}
 	box.OnConflictReset = r.resetSource
-	r.users = core.NewUserManagerWithOptions(0, c.driver.Capabilities().UserRateLimit)
+	r.users = core.NewUserManagerWithOptions(0, !c.attach || c.driver.Capabilities().UserRateLimit)
 	r.hook = core.NewTrafficHook(r.users)
 	return r, nil
 }
+
+func normalizeDriverName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return ""
+	case "sing-box":
+		return "singbox"
+	case "hy2", "hysteria2":
+		return "hysteria"
+	case "mieru":
+		return "mita"
+	case "ssh-tunnel":
+		return "ssh"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func resolveNodeDriver(c v2Options, n panelapi.SyncNode) (core.Driver, error) {
+	explicit := normalizeDriverName(n.Core)
+	if c.attach {
+		if explicit != "" && explicit != c.driver.Name() {
+			return nil, fmt.Errorf("attached %s runtime cannot run node %s on %s", c.driver.Name(), n.Key(), explicit)
+		}
+		return c.driver, nil
+	}
+	if explicit != "" {
+		if explicit == c.driver.Name() {
+			return c.driver, nil
+		}
+		return core.GetDriver(explicit)
+	}
+	def := c.driver.Name()
+	target := def
+	switch strings.ToLower(strings.TrimSpace(n.NodeType)) {
+	case "mieru":
+		target = "mita"
+	case "ssh", "ssh-tunnel":
+		target = "ssh"
+	case "anytls":
+		target = "singbox"
+	case "hysteria", "hysteria2", "hy2":
+		if def == "singbox" {
+			target = "singbox"
+		} else {
+			target = "hysteria"
+		}
+	case "vless":
+		if def == "singbox" && (n.VLESS == nil || n.VLESS.Decryption == "" || n.VLESS.Decryption == "none") {
+			target = "singbox"
+		} else {
+			target = "xray"
+		}
+	}
+	if target == def {
+		return c.driver, nil
+	}
+	return core.GetDriver(target)
+}
+
 func (r *v2Runtime) render(ctx context.Context, v panelapi.SyncResponse, plan *routingPlan) ([]byte, error) {
+	groups, err := r.renderGroups(ctx, v, plan)
+	if err != nil || len(groups) == 0 {
+		return nil, err
+	}
+	return groups[0].data, nil
+}
+
+func (r *v2Runtime) renderGroups(ctx context.Context, v panelapi.SyncResponse, plan *routingPlan) ([]renderedGroup, error) {
 	if v.Agent.AgentUID != r.cfg.uid || v.TopologyDigest == "" || v.TopologyRev < 1 {
 		return nil, fmt.Errorf("invalid topology identity")
 	}
@@ -163,63 +308,115 @@ func (r *v2Runtime) render(ctx context.Context, v panelapi.SyncResponse, plan *r
 		return nil, nil
 	}
 	c := r.cfg
-	name := c.driver.Name()
-	for i := range t.Nodes {
-		t.Nodes[i].Outbound = panelapi.OutboundSpec{Type: "direct"}
-	}
 	if err = validateChains(c, v); err != nil {
-		return nil, err
-	}
-	if err = core.ValidateTopologyCapabilities(t, c.driver.Capabilities()); err != nil {
-		return nil, err
-	}
-	if (name == "mita" || name == "hysteria") && len(t.Nodes) != 1 {
-		return nil, fmt.Errorf("adapter requires one inbound")
-	}
-	if name == "ssh" && c.attach {
-		return nil, fmt.Errorf("native ssh requires generated config")
-	}
-	ir, err := core.BuildTopologyConfigIR(t, configs, c.opts.ConfigPath, c.cert, c.key)
-	if err != nil {
 		return nil, err
 	}
 	if err = plan.prepare(v); err != nil {
 		return nil, err
 	}
-	// Dynamic egress rules must precede all forwarding rules in the core.
-	if (name == "xray" || name == "singbox") && useProxy(c, v) {
-		ir.Routes = nil
+	type bucket struct {
+		driver core.Driver
+		syncs  []panelapi.SyncNode
+		specs  []panelapi.NodeSpec
 	}
-	ir.APIAddr = c.opts.APIAddr
-	data, err := c.driver.MarshalConfig(ir)
-	if err != nil {
-		return nil, err
+	byDriver := map[string]*bucket{}
+	var names []string
+	for i, n := range v.Nodes {
+		drv, err := resolveNodeDriver(c, n)
+		if err != nil {
+			return nil, err
+		}
+		name := drv.Name()
+		b := byDriver[name]
+		if b == nil {
+			b = &bucket{driver: drv}
+			byDriver[name] = b
+			names = append(names, name)
+		}
+		spec := t.Nodes[i]
+		spec.Outbound = panelapi.OutboundSpec{Type: "direct"}
+		b.syncs = append(b.syncs, n)
+		b.specs = append(b.specs, spec)
 	}
-	if name == "singbox" {
-		err = checkSingbox(ctx, cmp.Or(c.opts.BinaryPath, "sing-box"), c.dir, data)
+	slices.Sort(names)
+	out := make([]renderedGroup, 0, len(names))
+	for _, name := range names {
+		b := byDriver[name]
+		subTopo := panelapi.Topology{Nodes: b.specs}
+		if err = core.ValidateTopologyCapabilities(subTopo, b.driver.Capabilities()); err != nil {
+			return nil, err
+		}
+		if (name == "mita" || name == "hysteria") && len(subTopo.Nodes) != 1 {
+			return nil, fmt.Errorf("adapter requires one inbound")
+		}
+		if name == "ssh" && c.attach {
+			return nil, fmt.Errorf("native ssh requires generated config")
+		}
+		cfgPath := c.opts.ConfigPath
+		if !c.attach && (len(names) > 1 || name != c.driver.Name() || cfgPath == "") {
+			cfgPath = filepath.Join(c.dir, "config."+name+".json")
+		}
+		certPath, keyPath := c.cert, c.key
+		if !c.attach && len(names) > 1 && certPath == "" && keyPath == "" && len(b.syncs) == 1 {
+			certPath = filepath.Join(c.dir, "cert-"+b.syncs[0].NodeID+".pem")
+			keyPath = filepath.Join(c.dir, "key-"+b.syncs[0].NodeID+".pem")
+		}
+		ir, err := core.BuildTopologyConfigIR(subTopo, configs, cfgPath, certPath, keyPath)
+		if err != nil {
+			return nil, err
+		}
+		// Dynamic egress rules must precede all forwarding rules in the core.
+		if (name == "xray" || name == "singbox") && useProxyFor(name, c, v.Agent.NodeRateMbps, b.syncs) {
+			ir.Routes = nil
+		}
+		if name == c.driver.Name() {
+			ir.APIAddr = c.opts.APIAddr
+		}
+		data, err := b.driver.MarshalConfig(ir)
+		if err != nil {
+			return nil, err
+		}
+		if name == "singbox" {
+			bin := "sing-box"
+			if name == c.driver.Name() && c.opts.BinaryPath != "" {
+				bin = c.opts.BinaryPath
+			}
+			if err = checkSingbox(ctx, bin, c.dir, data); err != nil {
+				return nil, err
+			}
+		}
+		out = append(out, renderedGroup{driver: b.driver, nodes: b.syncs, configPath: cfgPath, data: data})
 	}
-	return data, err
+	return out, nil
+}
+
+func dynamicUsersFor(name string, c v2Options) bool {
+	return name == "xray" || name == "singbox" || name == "mita" && c.driver.Name() == "mita" && c.egress.AllowDynamicUsers
 }
 func dynamicUsers(c v2Options) bool {
-	name := c.driver.Name()
-	return name == "xray" || name == "singbox" || name == "mita" && c.egress.AllowDynamicUsers
+	return dynamicUsersFor(c.driver.Name(), c)
 }
 func validateChains(c v2Options, v panelapi.SyncResponse) error {
-	if c.driver.Name() != "ssh" && !dynamicUsers(c) {
-		for _, n := range v.Nodes {
-			if len(n.ChainLinks) != 0 {
-				return fmt.Errorf("%s chain_links require dynamic egress user passthrough", c.driver.Name())
-			}
+	for _, n := range v.Nodes {
+		if len(n.ChainLinks) == 0 {
+			continue
+		}
+		drv, err := resolveNodeDriver(c, n)
+		if err != nil {
+			return err
+		}
+		if drv.Name() != "ssh" && !dynamicUsersFor(drv.Name(), c) {
+			return fmt.Errorf("%s chain_links require dynamic egress user passthrough", drv.Name())
 		}
 	}
 	return nil
 }
-func useProxy(c v2Options, v panelapi.SyncResponse) bool {
-	if c.driver.Name() == "ssh" {
+func useProxyFor(name string, c v2Options, nodeRateMbps int, nodes []panelapi.SyncNode) bool {
+	if name == "ssh" {
 		return false
 	}
-	if c.driver.Name() == "hysteria" && c.attach && c.egress.ListenAddr == "" && v.Agent.NodeRateMbps == 0 {
-		for _, n := range v.Nodes {
+	if name == "hysteria" && c.attach && c.egress.ListenAddr == "" && nodeRateMbps == 0 {
+		for _, n := range nodes {
 			if n.OutboundRef != "direct" || len(n.ChainLinks) != 0 || n.RelayUUID != "" {
 				return true
 			}
@@ -228,29 +425,60 @@ func useProxy(c v2Options, v panelapi.SyncResponse) bool {
 	}
 	return true
 }
+func useProxy(c v2Options, v panelapi.SyncResponse) bool {
+	return useProxyFor(c.driver.Name(), c, v.Agent.NodeRateMbps, v.Nodes)
+}
+
+func defaultDriverBinary(name string) string {
+	if name == "singbox" {
+		return "sing-box"
+	}
+	return name
+}
+
+func (r *v2Runtime) ensureIdleMitaStopped(ctx context.Context, hasMita bool) {
+	if r.cfg.attach || hasMita {
+		return
+	}
+	marker := filepath.Join(r.cfg.dir, "mita.managed")
+	if _, err := os.Stat(marker); err != nil {
+		return
+	}
+	bin := "mita"
+	if r.cfg.driver.Name() == "mita" && r.cfg.opts.BinaryPath != "" {
+		bin = r.cfg.opts.BinaryPath
+	}
+	stopManagedMitaFn(ctx, bin)
+	_ = os.Remove(marker)
+}
 
 func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var plan routingPlan
-	data, err := r.render(ctx, v, &plan)
+	groups, err := r.renderGroups(ctx, v, &plan)
 	if err != nil {
 		return err
 	}
 	c := r.cfg
-	opts := c.opts
-	opts.StartupContext = ctx
+	hasMita := slices.ContainsFunc(groups, func(g renderedGroup) bool { return g.driver.Name() == "mita" })
+	r.ensureIdleMitaStopped(ctx, hasMita)
 	if len(v.Nodes) == 0 {
 		r.active = v
 		r.intervals(v)
 		return nil
 	}
 	if !c.attach {
-		if err = os.MkdirAll(filepath.Dir(opts.ConfigPath), 0700); err != nil {
-			return err
-		}
-		if err = core.WriteFileWithMeta(opts.ConfigPath, ".agent-*.json", data, nil); err != nil {
-			return err
+		for _, g := range groups {
+			if g.driver.Name() == "ssh" && g.configPath == "" {
+				continue
+			}
+			if err = os.MkdirAll(filepath.Dir(g.configPath), 0700); err != nil {
+				return err
+			}
+			if err = core.WriteFileWithMeta(g.configPath, ".agent-*.json", g.data, nil); err != nil {
+				return err
+			}
 		}
 	}
 	defer func() {
@@ -259,8 +487,9 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 		}
 	}()
 	// Resolve the attached frontend before its namesake companion appears.
+	var attachedSingboxPID int
 	if c.attach && c.driver.Name() == "singbox" && len(plan.children) > 0 {
-		c.managedPID, _ = core.ExternalProcessIdentity(0, cmp.Or(opts.BinaryPath, "sing-box"))
+		attachedSingboxPID, _ = core.ExternalProcessIdentity(0, cmp.Or(c.opts.BinaryPath, "sing-box"))
 	}
 	for _, child := range plan.children {
 		if err = child.start(ctx, c.dir); err != nil {
@@ -268,57 +497,125 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 		}
 		r.companions = append(r.companions, child)
 	}
-	if len(v.Nodes) == 1 {
-		opts.InboundTag = v.Nodes[0].InboundTag()
-	}
-	opts.InboundFlows = map[string]core.FlowOverride{}
-	for _, n := range v.Nodes {
-		if n.VLESS != nil {
-			opts.InboundFlows[n.InboundTag()] = core.FlowOverride{Flow: n.VLESS.Flow, Set: true}
+	for _, g := range groups {
+		name := g.driver.Name()
+		var opts core.AttachOptions
+		if name == c.driver.Name() {
+			opts = c.opts
 		}
-	}
-	if useProxy(c, v) {
-		eg := c.egress
-		eg.InboundTag = opts.InboundTag
-		eg.AllowDynamicUsers = dynamicUsers(c)
-		eg.AccountDynamicUsers = eg.AllowDynamicUsers
-		if c.attach && c.driver.Name() == "hysteria" && !opts.HasStartCommand() && opts.ConfigPath != "" {
-			eg.ListenAddr, eg.Username, eg.Password, err = hysteria.AttachedEgress(opts.ConfigPath, eg.ListenAddr)
+		opts.StartupContext = ctx
+		opts.ConfigPath = g.configPath
+		if !c.attach {
+			switch name {
+			case "xray", "singbox", "hysteria":
+				if name != c.driver.Name() || !opts.HasStartCommand() {
+					subcmd := "run"
+					if name == "hysteria" {
+						subcmd = "server"
+					}
+					opts.BinaryPath = cmp.Or(opts.BinaryPath, defaultDriverBinary(name))
+					opts.ManagedArgs = []string{subcmd, "-c", g.configPath}
+					opts.ExecStart = ""
+				}
+			case "mita":
+				opts.BinaryPath = cmp.Or(opts.BinaryPath, "mita")
+				opts.StopOnClose = true
+				if name != c.driver.Name() {
+					opts.ManagedArgs = nil
+					opts.ExecStart = ""
+				}
+				_ = os.WriteFile(filepath.Join(c.dir, "mita.managed"), []byte("1\n"), 0600)
+			case "ssh":
+				opts.ManagedArgs = nil
+				opts.ExecStart = ""
+			}
+		}
+		if len(g.nodes) == 1 {
+			opts.InboundTag = g.nodes[0].InboundTag()
+		} else {
+			opts.InboundTag = ""
+		}
+		opts.InboundFlows = map[string]core.FlowOverride{}
+		for _, n := range g.nodes {
+			if n.VLESS != nil {
+				opts.InboundFlows[n.InboundTag()] = core.FlowOverride{Flow: n.VLESS.Flow, Set: true}
+			}
+		}
+		var slotProxy *egress.Server
+		if useProxyFor(name, c, v.Agent.NodeRateMbps, g.nodes) {
+			eg := c.egress
+			if len(groups) > 1 || name != c.driver.Name() {
+				eg.ListenAddr = ""
+			}
+			eg.InboundTag = opts.InboundTag
+			eg.AllowDynamicUsers = dynamicUsersFor(name, c)
+			eg.AccountDynamicUsers = eg.AllowDynamicUsers
+			if c.attach && name == "hysteria" && !opts.HasStartCommand() && opts.ConfigPath != "" {
+				eg.ListenAddr, eg.Username, eg.Password, err = hysteria.AttachedEgress(opts.ConfigPath, eg.ListenAddr)
+				if err != nil {
+					return err
+				}
+			}
+			slotProxy, err = egress.StartServer(eg, r.hook)
 			if err != nil {
 				return err
 			}
+			if err = slotProxy.SetUpstreams(plan.routes, plan.defaults); err != nil {
+				_ = slotProxy.Close()
+				return err
+			}
+			opts.EgressProxy = slotProxy.Endpoint()
+		} else if name == "ssh" {
+			opts.Upstreams = plan.routes
 		}
-		r.proxy, err = egress.StartServer(eg, r.hook)
+		eng, err := g.driver.NewEngine(opts, r.hook)
 		if err != nil {
+			if slotProxy != nil {
+				_ = slotProxy.Close()
+			}
 			return err
 		}
-		if err = r.proxy.SetUpstreams(plan.routes, plan.defaults); err != nil {
+		slotPID := 0
+		if c.attach && name == "singbox" {
+			slotPID = attachedSingboxPID
+		}
+		slot := engineSlot{
+			driver:         g.driver,
+			nodes:          g.nodes,
+			engine:         eng,
+			proxy:          slotProxy,
+			binaryPath:     opts.BinaryPath,
+			managedPID:     slotPID,
+			hasManagedArgs: len(opts.ManagedArgs) > 0,
+		}
+		r.engines = append(r.engines, slot)
+		if len(r.engines) == 1 {
+			r.engine = eng
+			r.proxy = slotProxy
+		} else {
+			r.engine = multiEngine(r.engines)
+			r.proxy = nil
+		}
+		if err = eng.Start(); err != nil {
 			return err
 		}
-		opts.EgressProxy = r.proxy.Endpoint()
-	} else if c.driver.Name() == "ssh" {
-		opts.Upstreams = plan.routes
-	}
-	r.engine, err = c.driver.NewEngine(opts, r.hook)
-	if err != nil {
-		return err
-	}
-	if err = r.engine.Start(); err != nil {
-		return err
-	}
-	tags := r.engine.InboundTags()
-	if len(tags) != len(v.Nodes) {
-		return fmt.Errorf("incomplete inbound set")
-	}
-	for _, n := range v.Nodes {
-		if !slices.Contains(tags, n.InboundTag()) {
-			return fmt.Errorf("inbound missing at startup")
+		tags := eng.InboundTags()
+		if len(tags) != len(g.nodes) {
+			return fmt.Errorf("incomplete inbound set")
+		}
+		for _, n := range g.nodes {
+			if !slices.Contains(tags, n.InboundTag()) {
+				return fmt.Errorf("inbound missing at startup")
+			}
+		}
+		if b, ok := r.box.State.TrackerBaselines[name]; ok {
+			if p, ok := eng.(core.BaselineProvider); ok {
+				p.ImportTrackerBaseline(b)
+			}
 		}
 	}
-	if b, ok := r.box.State.TrackerBaselines[c.driver.Name()]; ok {
-		if p, ok := r.engine.(core.BaselineProvider); ok {
-			p.ImportTrackerBaseline(b)
-		}
+	if len(r.engines) > 1 {
+		r.engine = multiEngine(r.engines)
 	}
 	users, err := v.ResolveUsersByInbound()
 	if err != nil {
@@ -332,19 +629,28 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 	if err = r.users.ApplyEngineByInboundContext(ctx, r.engine, users); err != nil {
 		return err
 	}
-	if c.driver.Name() != "ssh" {
-		if p, ok := r.engine.(interface{ ManagedPID() int }); ok && len(opts.ManagedArgs) > 0 {
-			c.managedPID = p.ManagedPID()
-			if c.managedPID <= 0 {
-				return fmt.Errorf("missing managed core process")
+	// Check ManagedPID AFTER ApplyEngineByInboundContext because V2 managed sing-box
+	// spawns its child process on the first complete config+user write.
+	for i := range r.engines {
+		if r.engines[i].driver.Name() != "ssh" && r.engines[i].hasManagedArgs {
+			if p, ok := r.engines[i].engine.(interface{ ManagedPID() int }); ok {
+				pid := p.ManagedPID()
+				if pid <= 0 {
+					return fmt.Errorf("missing managed core process")
+				}
+				r.engines[i].managedPID = pid
 			}
 		}
 	}
-	if err = probeListeners(ctx, c, v, r.companions...); err != nil {
+	if err = probeEngineSlots(ctx, c, r.engines, r.companions...); err != nil {
 		return err
 	}
-	if err = r.engine.PollStats(ctx); err != nil {
-		return err
+	for _, s := range r.engines {
+		if s.driver.Name() != "ssh" {
+			if err = s.engine.PollStats(ctx); err != nil {
+				return err
+			}
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -353,13 +659,39 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 	r.intervals(v)
 	return nil
 }
-func (r *v2Runtime) closeData() {
-	if r.proxy != nil {
-		_ = r.proxy.Close()
-		r.proxy = nil
+
+func (r *v2Runtime) activeSlots() []engineSlot {
+	if len(r.engines) > 0 {
+		return r.engines
 	}
 	if r.engine != nil {
-		_ = r.engine.Close()
+		return []engineSlot{{driver: r.cfg.driver, nodes: r.active.Nodes, engine: r.engine, proxy: r.proxy}}
+	}
+	return nil
+}
+
+func (r *v2Runtime) closeData() {
+	closedProxies := map[*egress.Server]bool{}
+	closedEngines := map[core.Engine]bool{}
+	for _, s := range r.engines {
+		if s.proxy != nil && !closedProxies[s.proxy] {
+			closedProxies[s.proxy] = true
+			_ = s.proxy.Close()
+		}
+		if s.engine != nil && !closedEngines[s.engine] {
+			closedEngines[s.engine] = true
+			_ = s.engine.Close()
+		}
+	}
+	r.engines = nil
+	if r.proxy != nil && !closedProxies[r.proxy] {
+		_ = r.proxy.Close()
+	}
+	r.proxy = nil
+	if r.engine != nil {
+		if _, isMulti := r.engine.(multiEngine); !isMulti && !closedEngines[r.engine] {
+			_ = r.engine.Close()
+		}
 		r.engine = nil
 	}
 	for _, child := range r.companions {
@@ -382,7 +714,7 @@ func (r *v2Runtime) boot(ctx context.Context) error {
 		}
 		log.Printf("candidate rev=%d failed health check", v.TopologyRev)
 		// Failed resource probes may have populated provisional users and counters.
-		r.users = core.NewUserManagerWithOptions(0, r.cfg.driver.Capabilities().UserRateLimit)
+		r.users = core.NewUserManagerWithOptions(0, !r.cfg.attach || r.cfg.driver.Capabilities().UserRateLimit)
 		r.hook = core.NewTrafficHook(r.users)
 		if err = r.slots.RejectCandidate(safeFailure(err)); err != nil {
 			return err
@@ -401,7 +733,7 @@ func (r *v2Runtime) boot(ctx context.Context) error {
 		if next, changed := mergeHot(good, v); changed {
 			// A static single-inbound fallback must still accept revocations.
 			if validateChains(r.cfg, next) != nil {
-				next.Nodes[0].ChainLinks = nil
+				clearUnsupportedChainLinks(r.cfg, &next)
 			}
 			if err = r.slots.SaveHot(next); err != nil {
 				return err
@@ -448,7 +780,7 @@ func (r *v2Runtime) applyHot(ctx context.Context, v panelapi.SyncResponse) error
 		if r.active.TopologyRev == v.TopologyRev && r.active.TopologyDigest == v.TopologyDigest {
 			return err
 		}
-		next.Nodes[0].ChainLinks = nil
+		clearUnsupportedChainLinks(r.cfg, &next)
 	}
 	users, err := next.ResolveUsersByInbound()
 	if err != nil {
@@ -493,10 +825,26 @@ func mergeHot(old, v panelapi.SyncResponse) (panelapi.SyncResponse, bool) {
 	return next, changed
 }
 
+func clearUnsupportedChainLinks(c v2Options, v *panelapi.SyncResponse) {
+	for i := range v.Nodes {
+		if drv, err := resolveNodeDriver(c, v.Nodes[i]); err != nil || (drv.Name() != "ssh" && !dynamicUsersFor(drv.Name(), c)) {
+			v.Nodes[i].ChainLinks = nil
+		}
+	}
+}
+
 func (r *v2Runtime) request() (panelapi.SyncRequest, error) {
 	s := r.box.State
 	caps, _ := json.Marshal(r.cfg.driver.Capabilities())
-	q := panelapi.SyncRequest{ETag: r.etag, AgentRev: s.AckedTopologyRev, AgentCore: r.cfg.driver.Name(), AgentCaps: string(caps), LedgerEpoch: s.Epoch, LedgerAckedSeq: s.LastAckedSeq, LedgerPayloadHash: s.LastAckedHash, LedgerSealedSummary: r.box.SealedSummary()}
+	agentCore := r.cfg.driver.Name()
+	if len(r.engines) > 0 {
+		names := make([]string, 0, len(r.engines))
+		for _, slot := range r.engines {
+			names = append(names, slot.driver.Name())
+		}
+		agentCore = strings.Join(names, ",")
+	}
+	q := panelapi.SyncRequest{ETag: r.etag, AgentRev: s.AckedTopologyRev, AgentCore: agentCore, AgentCaps: string(caps), LedgerEpoch: s.Epoch, LedgerAckedSeq: s.LastAckedSeq, LedgerPayloadHash: s.LastAckedHash, LedgerSealedSummary: r.box.SealedSummary()}
 	if f, err := r.slots.Failure(); err != nil {
 		return q, err
 	} else if f != nil {
@@ -506,8 +854,14 @@ func (r *v2Runtime) request() (panelapi.SyncRequest, error) {
 			q.ETag = ""
 		}
 	}
-	if src, ok := r.engine.(interface{ SSHPublicKeys() []string }); ok {
-		q.AgentSSHPubKeys = strings.Join(src.SSHPublicKeys(), ",")
+	var pubKeys []string
+	for _, slot := range r.activeSlots() {
+		if src, ok := slot.engine.(interface{ SSHPublicKeys() []string }); ok {
+			pubKeys = append(pubKeys, src.SSHPublicKeys()...)
+		}
+	}
+	if len(pubKeys) > 0 {
+		q.AgentSSHPubKeys = strings.Join(pubKeys, ",")
 	}
 	return q, nil
 }
@@ -590,10 +944,14 @@ func (r *v2Runtime) sync(ctx context.Context, push bool) (restart bool, err erro
 }
 func (r *v2Runtime) resetSource() {
 	// Do not enter the new history until a fresh sample has established the baseline.
-	if r.engine != nil {
+	for _, slot := range r.activeSlots() {
+		if slot.engine == nil || slot.driver.Name() == "ssh" {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := r.engine.PollStats(ctx); err != nil {
+		err := slot.engine.PollStats(ctx)
+		cancel()
+		if err != nil {
 			r.reseed = true
 			log.Print("conflict baseline sample failed, awaiting a fresh sample")
 		}
@@ -601,14 +959,21 @@ func (r *v2Runtime) resetSource() {
 	r.hook.CommitSnapshot(r.hook.SnapshotDelta())
 }
 func (r *v2Runtime) sample(ctx context.Context, final bool) error {
-	if r.engine == nil {
+	slots := r.activeSlots()
+	if len(slots) == 0 {
 		return nil
 	}
 	var pollErr error
-	if r.cfg.driver.Name() != "ssh" {
-		sampleCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		pollErr = r.engine.PollStats(sampleCtx)
-		cancel()
+	nodeDriver := make(map[string]string, len(r.active.Nodes))
+	for _, slot := range slots {
+		for _, n := range slot.nodes {
+			nodeDriver[n.InboundTag()] = slot.driver.Name()
+		}
+		if slot.engine != nil && slot.driver.Name() != "ssh" {
+			sampleCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			pollErr = errors.Join(pollErr, slot.engine.PollStats(sampleCtx))
+			cancel()
+		}
 	}
 	var at time.Time
 	if pollErr == nil {
@@ -633,10 +998,11 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 		if !ok {
 			return fmt.Errorf("unmapped traffic inbound %q", tag)
 		}
+		drvName := cmp.Or(nodeDriver[inbound], r.cfg.driver.Name())
 		key := n.Key()
 		if tagged {
 			key += "@" + suffix
-		} else if n.OutboundRef != "direct" && !dynamicUsers(r.cfg) && r.cfg.driver.Name() != "ssh" {
+		} else if n.OutboundRef != "direct" && !dynamicUsersFor(drvName, r.cfg) && drvName != "ssh" {
 			// Static frontends report untagged cumulative counters. For dynamic
 			// sessions the absence of a suffix already means a free route.
 			key = core.TrafficTag(key, r.active.Outbounds[n.OutboundRef].ID)
@@ -660,11 +1026,23 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 		pending[key] = dst
 	}
 	var baselines map[string]panelapi.TrackerBaseline
-	if p, ok := r.engine.(core.BaselineProvider); ok && !r.reseed {
-		if b, ok := p.ExportTrackerBaseline(); ok {
-			baselines = map[string]panelapi.TrackerBaseline{r.cfg.driver.Name(): b}
-		} else if pollErr != nil {
-			baselines = r.box.State.TrackerBaselines
+	if !r.reseed {
+		for _, slot := range slots {
+			if p, ok := slot.engine.(core.BaselineProvider); ok {
+				if b, ok := p.ExportTrackerBaseline(); ok {
+					if baselines == nil {
+						baselines = map[string]panelapi.TrackerBaseline{}
+					}
+					baselines[slot.driver.Name()] = b
+				} else if pollErr != nil && r.box.State.TrackerBaselines != nil {
+					if prev, has := r.box.State.TrackerBaselines[slot.driver.Name()]; has {
+						if baselines == nil {
+							baselines = map[string]panelapi.TrackerBaseline{}
+						}
+						baselines[slot.driver.Name()] = prev
+					}
+				}
+			}
 		}
 	}
 	if err := r.box.Checkpoint(r.active.TopologyRev, pending, baselines, at, (final || r.box.State.FinalSampleFailed) && pollErr != nil); err != nil {
@@ -681,10 +1059,21 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 // An attached daemon survives the shell. Withdraw its users at handoff while
 // retaining the old credentials locally to resolve the final cumulative sample.
 func (r *v2Runtime) drainExternal(ctx context.Context) error {
-	if !r.transition || r.engine == nil || r.cfg.driver.Name() == "ssh" {
+	if !r.transition {
 		return nil
 	}
-	if child, ok := r.engine.(interface{ ManagedPID() int }); ok && child.ManagedPID() > 0 {
+	slots := r.activeSlots()
+	var external []engineSlot
+	for _, slot := range slots {
+		if slot.engine == nil || slot.driver.Name() == "ssh" {
+			continue
+		}
+		if child, ok := slot.engine.(interface{ ManagedPID() int }); ok && child.ManagedPID() > 0 {
+			continue
+		}
+		external = append(external, slot)
+	}
+	if len(external) == 0 {
 		return nil
 	}
 	if err := r.sample(ctx, false); err != nil {
@@ -697,10 +1086,18 @@ func (r *v2Runtime) drainExternal(ctx context.Context) error {
 		empty[tag] = []panelapi.User{}
 		old[tag] = r.users.InboundSnapshot(tag)
 	}
-	if engine, ok := r.engine.(core.ContextUserApplier); ok {
-		return engine.ApplyUsersByInboundContext(ctx, empty, old)
+	for _, slot := range external {
+		var err error
+		if engine, ok := slot.engine.(core.ContextUserApplier); ok {
+			err = engine.ApplyUsersByInboundContext(ctx, empty, old)
+		} else {
+			err = slot.engine.ApplyUsersByInbound(empty, old)
+		}
+		if err != nil {
+			return err
+		}
 	}
-	return r.engine.ApplyUsersByInbound(empty, old)
+	return nil
 }
 
 func (r *v2Runtime) shutdown() error {
@@ -714,20 +1111,44 @@ func (r *v2Runtime) shutdown() error {
 			drainErr = errors.Join(drainErr, err)
 		}
 	}
-	if r.engine != nil && r.cfg.driver.Name() == "ssh" {
+	slots := r.activeSlots()
+	for i := range r.engines {
+		if r.engines[i].engine != nil && r.engines[i].driver.Name() == "ssh" {
+			closed := r.engines[i].engine
+			if err := closed.Close(); err != nil {
+				log.Print(err)
+			}
+			r.engines[i].engine = nil
+			if r.engine == closed {
+				r.engine = nil
+			}
+		}
+	}
+	if len(r.engines) == 0 && r.engine != nil && r.cfg.driver.Name() == "ssh" {
 		if err := r.engine.Close(); err != nil {
 			log.Print(err)
 		}
+		r.engine = nil
 	}
-	if r.proxy != nil {
+	drainedProxies := map[*egress.Server]bool{}
+	for _, s := range slots {
+		if s.proxy != nil && !drainedProxies[s.proxy] {
+			drainedProxies[s.proxy] = true
+			s.proxy.Drain()
+		}
+	}
+	if r.proxy != nil && !drainedProxies[r.proxy] {
 		r.proxy.Drain()
+	}
+	if len(slots) > 0 {
+		// Ensure final sample runs even when native ssh was the sole slot and closed above.
+		if len(r.activeSlots()) == 0 {
+			r.engines = []engineSlot{{driver: slots[0].driver, nodes: slots[0].nodes}}
+		}
 	}
 	err := r.sample(context.Background(), true)
 	if err == nil {
 		err = r.box.Freeze()
-	}
-	if r.cfg.driver.Name() == "ssh" {
-		r.engine = nil
 	}
 	r.closeData()
 	if err != nil {

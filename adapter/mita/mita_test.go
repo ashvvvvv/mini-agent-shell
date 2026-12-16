@@ -15,18 +15,27 @@ import (
 
 type fakeMitaRunner struct {
 	statusOutput   string
+	statusErrOnce  bool
 	liveConfigJSON string
 	metricsOutput  string
 	calls          [][]string
 	lastReplaced   map[string]any
 }
 
-func (f *fakeMitaRunner) Run(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+func (f *fakeMitaRunner) Run(_ context.Context, bin string, args ...string) ([]byte, []byte, error) {
 	cp := append([]string(nil), args...)
+	if bin == "systemctl" {
+		f.calls = append(f.calls, append([]string{"systemctl"}, cp...))
+		return []byte("ok"), nil, nil
+	}
 	f.calls = append(f.calls, cp)
 	cmd := strings.Join(args, " ")
 	switch {
 	case cmd == "status":
+		if f.statusErrOnce {
+			f.statusErrOnce = false
+			return nil, nil, fmt.Errorf("dial unix /var/run/mita.sock: no such file")
+		}
 		return []byte(f.statusOutput), nil, nil
 	case cmd == "describe config":
 		return []byte(f.liveConfigJSON), nil, nil
@@ -327,5 +336,55 @@ func TestMitaPollBeforeStopAndReset(t *testing.T) {
 	}
 	if len(e.tracker.ExportBaseline()) != 0 || hook.SnapshotDelta()["mieru-in"]["1"][0] != 3 {
 		t.Fatal("lost final sample or stale baseline")
+	}
+}
+
+func TestMitaStopOnCloseOnlyInManagedMode(t *testing.T) {
+	// Attach mode (StopOnClose == false): Close() must NOT stop host daemon.
+	attachRunner := &fakeMitaRunner{statusOutput: "proxy status: RUNNING", liveConfigJSON: `{"users":[]}`, metricsOutput: `{}`}
+	eAttach, err := NewEngineWithRunner(core.AttachOptions{BinaryPath: "mita", StopOnClose: false}, core.NewTrafficHook(core.NewUserManager(0)), attachRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eAttach.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := eAttach.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range attachRunner.calls {
+		if len(c) > 0 && c[0] == "stop" {
+			t.Fatalf("attach mode Close() unexpectedly stopped mita daemon: %v", attachRunner.calls)
+		}
+	}
+
+	// Managed mode (StopOnClose == true): Start() wakes disabled `mita.service` on demand when `mita status` initially fails,
+	// and Close() MUST call both `mita stop` and `systemctl stop mita.service` so 0 ports and 0 processes remain.
+	managedRunner := &fakeMitaRunner{statusOutput: "proxy status: STOPPED", statusErrOnce: true, liveConfigJSON: `{"users":[]}`, metricsOutput: `{}`}
+	eManaged, err := NewEngineWithRunner(core.AttachOptions{BinaryPath: "mita", StopOnClose: true}, core.NewTrafficHook(core.NewUserManager(0)), managedRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eManaged.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := eManaged.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var sawWake, sawStop, sawSvcStop bool
+	for _, c := range managedRunner.calls {
+		s := strings.Join(c, " ")
+		if s == "systemctl start mita.service" {
+			sawWake = true
+		}
+		if s == "stop" {
+			sawStop = true
+		}
+		if s == "systemctl stop mita.service" {
+			sawSvcStop = true
+		}
+	}
+	if !sawWake || !sawStop || !sawSvcStop {
+		t.Fatalf("expected managed lifecycle to wake and stop mita.service cleanly, got %v", managedRunner.calls)
 	}
 }

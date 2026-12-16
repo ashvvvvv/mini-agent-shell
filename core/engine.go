@@ -49,6 +49,7 @@ type AttachOptions struct {
 	HY2Tuning        HY2Tuning               // Optional Hysteria2 bandwidth overrides for hysteria adapters
 	InboundFlows     map[string]FlowOverride // Optional per-inbound VLESS flow overrides (e.g. from panel UniProxy/config)
 	DefaultVLESSFlow FlowOverride            // Optional single-inbound VLESS flow override when managing one inbound
+	StopOnClose      bool                    // Stop managed host daemon (e.g. `mita stop`) on Engine.Close()
 }
 
 // StartContext keeps legacy attaches unbounded unless a caller supplied a deadline.

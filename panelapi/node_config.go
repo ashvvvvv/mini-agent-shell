@@ -69,6 +69,8 @@ type EncryptionSettings struct {
 }
 
 type NodeConfig struct {
+	Core                  string             `json:"core,omitempty"`
+	CoreOverride          map[string]any     `json:"core_override,omitempty"`
 	HostPrivateKey        string             `json:"host_private_key_ed25519,omitempty"`
 	PortBindings          []MieruPortBinding `json:"port_bindings,omitempty"`
 	Protocol              string             `json:"protocol,omitempty"`

@@ -131,23 +131,38 @@ func ValidateNodeProtocol(node panelapi.NodeSpec, cfg panelapi.NodeConfig) error
 
 // InboundIRFromNodeConfig translates a panel NodeConfig into a core-agnostic InboundIR.
 func InboundIRFromNodeConfig(cfg panelapi.NodeConfig, opts XboardGenerateOptions) (InboundIR, error) {
+	var (
+		in  InboundIR
+		err error
+	)
 	switch strings.ToLower(cfg.Protocol) {
 	case "vless":
-		return vlessInboundIR(cfg)
+		in, err = vlessInboundIR(cfg)
 	case "hysteria", "hysteria2":
 		if cfg.Version != 0 && cfg.Version != 2 {
 			return InboundIR{}, fmt.Errorf("unsupported hysteria version %d", cfg.Version)
 		}
-		return hy2InboundIR(cfg, opts)
+		in, err = hy2InboundIR(cfg, opts)
 	case "mieru":
-		return mieruInboundIR(cfg)
+		in, err = mieruInboundIR(cfg)
 	case "anytls":
-		return anytlsInboundIR(cfg, opts)
+		in, err = anytlsInboundIR(cfg, opts)
 	case "ssh", "ssh-tunnel":
-		return sshInboundIR(cfg, opts)
+		in, err = sshInboundIR(cfg, opts)
 	default:
 		return InboundIR{}, fmt.Errorf("unsupported node protocol %q", cfg.Protocol)
 	}
+	if err != nil {
+		return InboundIR{}, err
+	}
+	if len(cfg.CoreOverride) > 0 {
+		override, err := SanitizeCoreOverride(cfg.CoreOverride)
+		if err != nil {
+			return InboundIR{}, err
+		}
+		in.CoreOverride = override
+	}
+	return in, nil
 }
 
 func isRawTCPNetwork(network string) bool {

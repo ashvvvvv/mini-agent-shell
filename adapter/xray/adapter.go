@@ -280,6 +280,9 @@ func (e *Engine) Start() error {
 				m.Flow = strings.TrimSpace(e.opts.DefaultVLESSFlow.Flow)
 				m.FlowExplicit = true
 			}
+			if !isVisionCapableNetwork(m.Network) && strings.EqualFold(m.Flow, "xtls-rprx-vision") {
+				m.Flow = ""
+			}
 			byTag[tag] = m
 		}
 	}

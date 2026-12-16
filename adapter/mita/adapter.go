@@ -135,6 +135,22 @@ func (e *Engine) Start() error {
 			case <-time.After(250 * time.Millisecond):
 			}
 		}
+	} else if statusErr != nil && e.opts.StopOnClose {
+		// In V2 Managed Mode, a standby pre-installed `mita.service` is kept disabled (0 MB RAM, 0 ports)
+		// until Mieru is enabled in the panel; wake `mita.service` on demand here.
+		_, _, _ = e.runner.Run(ctx, "systemctl", "start", "mita.service")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			statusOut, statusErr = e.checkStatus(ctx)
+			if statusErr == nil {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
 	}
 	if statusErr != nil {
 		return fmt.Errorf("attach to mita daemon (%s status): %w", e.bin, statusErr)
@@ -196,12 +212,21 @@ func (e *Engine) Close() error {
 	e.mu.Lock()
 	cmd := e.managedCmd
 	e.managedCmd = nil
+	stopDaemon := cmd == nil && e.opts.StopOnClose
+	if stopDaemon {
+		e.proxyRunning = false
+	}
 	e.mu.Unlock()
 
-	// In Attach Mode (managedCmd == nil), leave the host systemd mita daemon untouched!
+	// In Attach Mode (managedCmd == nil && !StopOnClose), leave the host systemd mita daemon untouched!
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
+	} else if stopDaemon {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _, _ = e.runner.Run(ctx, e.bin, "stop")
+		_, _, _ = e.runner.Run(ctx, "systemctl", "stop", "mita.service")
 	}
 	return nil
 }

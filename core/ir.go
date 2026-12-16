@@ -48,6 +48,9 @@ type InboundIR struct {
 
 	// SSH fields
 	SSH *SSHIR `json:"ssh,omitempty"`
+
+	// Optional admin-supplied inbound JSON patch merged before locking invariants.
+	CoreOverride map[string]any `json:"core_override,omitempty"`
 }
 
 // SSHIR holds normalized SSH tunnel server inbound parameters.

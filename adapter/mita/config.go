@@ -85,6 +85,21 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 			root["trafficPattern"] = tpObj
 		}
 	}
+	if len(mieruIn.CoreOverride) > 0 {
+		clean, err := core.SanitizeCoreOverride(mieruIn.CoreOverride)
+		if err != nil {
+			return nil, err
+		}
+		root = core.DeepMergeMap(root, clean)
+		root["portBindings"] = pbs
+		root["users"] = []any{}
+		delete(root, "egress")
+		if listen != "" && listen != "0.0.0.0" && listen != "::" {
+			root["listenIPAddress"] = listen
+		} else {
+			delete(root, "listenIPAddress")
+		}
+	}
 
 	return json.MarshalIndent(root, "", "  ")
 }

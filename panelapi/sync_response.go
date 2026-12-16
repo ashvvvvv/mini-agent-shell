@@ -33,6 +33,7 @@ type SyncResponse struct {
 type SyncNode struct {
 	NodeID         string          `json:"node_id"`
 	NodeType       string          `json:"node_type"`
+	Core           string          `json:"core,omitempty"`
 	Tag            string          `json:"tag"`
 	Listen         string          `json:"listen"`
 	ServerPort     int             `json:"server_port,omitempty"`
@@ -41,6 +42,7 @@ type SyncNode struct {
 	ChainLinks     []ChainLink     `json:"chain_links,omitempty"`
 	RelayUUID      string          `json:"relay_uuid,omitempty"`
 	UserIDs        []int           `json:"user_ids"`
+	CoreOverride   map[string]any  `json:"core_override,omitempty"`
 	VLESS          *VLESSConfig    `json:"vless,omitempty"`
 	Hysteria       *HysteriaConfig `json:"hysteria,omitempty"`
 	Mieru          *MieruConfig    `json:"mieru,omitempty"`
@@ -118,7 +120,7 @@ type SSHConfig struct {
 }
 
 func (n SyncNode) spec() NodeSpec {
-	return NodeSpec{NodeID: n.NodeID, NodeType: n.NodeType, Tag: n.Tag, Listen: n.Listen}
+	return NodeSpec{NodeID: n.NodeID, NodeType: n.NodeType, Core: n.Core, Tag: n.Tag, Listen: n.Listen, CoreOverride: n.CoreOverride}
 }
 func (n SyncNode) InboundTag() string { return n.spec().InboundTag() }
 func (n SyncNode) Key() string        { return n.spec().Key() }
@@ -236,7 +238,7 @@ func (s SyncResponse) ToTopologyAndNodeConfigs() (Topology, map[string]NodeConfi
 	}
 	configs := make(map[string]NodeConfig, len(t.Nodes))
 	for _, n := range s.Nodes {
-		c := NodeConfig{Protocol: normalizeNodeType(n.NodeType), ListenIP: n.Listen, ServerPort: n.ServerPort, BaseConfig: BaseConfig{PullInterval: s.SyncInterval, PushInterval: s.PushInterval}}
+		c := NodeConfig{Core: n.Core, CoreOverride: n.CoreOverride, Protocol: normalizeNodeType(n.NodeType), ListenIP: n.Listen, ServerPort: n.ServerPort, BaseConfig: BaseConfig{PullInterval: s.SyncInterval, PushInterval: s.PushInterval}}
 		switch c.Protocol {
 		case "vless":
 			if v := n.VLESS; v != nil {

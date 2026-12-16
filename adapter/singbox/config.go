@@ -22,11 +22,12 @@ const (
 )
 
 type inboundMeta struct {
-	Tag      string
-	Type     string // vless, hysteria2, vmess, trojan, shadowsocks, tuic, anytls, socks, http, mixed
-	Flow     string
-	Index    int
-	HasUsers bool
+	Tag             string
+	Type            string // vless, hysteria2, vmess, trojan, shadowsocks, tuic, anytls, socks, http, mixed
+	Flow            string
+	Index           int
+	HasUsers        bool
+	FramedTransport bool
 }
 
 type parsedConfigMeta struct {
@@ -143,7 +144,7 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 		} else if in.TLS != nil {
 			obj["tls"] = marshalTLSIR(in.TLS)
 		}
-		return obj, nil
+		return applySingboxInboundOverride(obj, in, "vless", tag, listen)
 
 	case "anytls":
 		tag := strings.TrimSpace(in.Tag)
@@ -165,7 +166,7 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 		} else if in.TLS != nil {
 			obj["tls"] = marshalTLSIR(in.TLS)
 		}
-		return obj, nil
+		return applySingboxInboundOverride(obj, in, "anytls", tag, listen)
 
 	case "hysteria2", "hysteria", "hy2":
 		tag := strings.TrimSpace(in.Tag)
@@ -197,11 +198,29 @@ func marshalInboundIR(in core.InboundIR) (map[string]any, error) {
 		if in.TLS != nil {
 			obj["tls"] = marshalTLSIR(in.TLS)
 		}
-		return obj, nil
+		return applySingboxInboundOverride(obj, in, "hysteria2", tag, listen)
 
 	default:
 		return nil, fmt.Errorf("sing-box adapter MarshalConfig does not support inbound protocol %q", in.Protocol)
 	}
+}
+
+func applySingboxInboundOverride(obj map[string]any, in core.InboundIR, typ, tag, listen string) (map[string]any, error) {
+	if len(in.CoreOverride) == 0 {
+		return obj, nil
+	}
+	clean, err := core.SanitizeCoreOverride(in.CoreOverride)
+	if err != nil {
+		return nil, err
+	}
+	obj = core.DeepMergeMap(obj, clean)
+	obj["type"] = typ
+	obj["tag"] = tag
+	obj["listen"] = listen
+	obj["listen_port"] = in.Port
+	obj["users"] = []any{}
+	delete(obj, "detour")
+	return obj, nil
 }
 
 func marshalRealityTLSIR(r *core.RealityIR) map[string]any {
@@ -322,11 +341,16 @@ func parseSingboxConfig(raw []byte) (map[string]any, parsedConfigMeta, error) {
 			continue
 		}
 		flow := detectVLESSFlow(m, typ)
+		framed := false
+		if trObj, ok := m["transport"].(map[string]any); ok {
+			framed = strings.TrimSpace(stringField(trObj, "type")) != ""
+		}
 		meta.Inbounds = append(meta.Inbounds, inboundMeta{
-			Tag:   tag,
-			Type:  typ,
-			Flow:  flow,
-			Index: i,
+			Tag:             tag,
+			Type:            typ,
+			Flow:            flow,
+			Index:           i,
+			FramedTransport: framed,
 		})
 	}
 	return cfg, meta, nil

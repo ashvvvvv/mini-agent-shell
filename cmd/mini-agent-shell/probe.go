@@ -15,9 +15,9 @@ type listenerKey struct {
 	port    int
 }
 
-func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse, children ...*companion) error {
+func nodeWantedListeners(nodes []panelapi.SyncNode) map[listenerKey]string {
 	want := map[listenerKey]string{}
-	for _, n := range v.Nodes {
+	for _, n := range nodes {
 		host := n.Listen
 		if host == "" || net.ParseIP(host).IsUnspecified() {
 			host = "127.0.0.1"
@@ -25,14 +25,24 @@ func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse, c
 		switch {
 		case n.Mieru != nil && len(n.Mieru.PortBindings) > 0:
 			for _, b := range n.Mieru.PortBindings {
-				first, last := b.Port, b.Port
-				if b.PortRange != "" {
-					a, z, _ := strings.Cut(b.PortRange, "-")
-					first, _ = strconv.Atoi(a)
-					last, _ = strconv.Atoi(z)
+				proto := strings.ToLower(strings.TrimSpace(b.Protocol))
+				if proto == "" {
+					proto = "tcp"
 				}
-				for p := first; p <= last; p++ {
-					want[listenerKey{strings.ToLower(b.Protocol), p}] = host
+				first, last := b.Port, b.Port
+				if rng := strings.TrimSpace(b.PortRange); rng != "" {
+					if a, z, ok := strings.Cut(rng, "-"); ok {
+						first, _ = strconv.Atoi(strings.TrimSpace(a))
+						last, _ = strconv.Atoi(strings.TrimSpace(z))
+					} else {
+						first, _ = strconv.Atoi(rng)
+						last = first
+					}
+				}
+				if first > 0 && last >= first {
+					for p := first; p <= last; p++ {
+						want[listenerKey{proto, p}] = host
+					}
 				}
 			}
 		case strings.HasPrefix(n.Key(), "hysteria:"):
@@ -41,8 +51,41 @@ func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse, c
 			want[listenerKey{"tcp", n.ServerPort}] = host
 		}
 	}
+	return want
+}
+
+func probeListeners(ctx context.Context, c v2Options, v panelapi.SyncResponse, children ...*companion) error {
+	return probeEngineSlots(ctx, c, []engineSlot{{
+		driver:     c.driver,
+		nodes:      v.Nodes,
+		binaryPath: c.opts.BinaryPath,
+		managedPID: c.managedPID,
+	}}, children...)
+}
+
+func probeEngineSlots(ctx context.Context, c v2Options, slots []engineSlot, children ...*companion) error {
+	slotWants := make([]map[listenerKey]string, len(slots))
+	for i, s := range slots {
+		slotWants[i] = nodeWantedListeners(s.nodes)
+	}
 	for {
-		ready := c.driver.Name() == "ssh" || listenersReady(ctx, c, want)
+		ready := true
+		for i, s := range slots {
+			if s.driver.Name() == "ssh" || len(s.nodes) == 0 {
+				continue
+			}
+			if len(slotWants[i]) == 0 {
+				return fmt.Errorf("listener readiness: no valid ports resolved for %s", s.driver.Name())
+			}
+			sc := c
+			sc.driver = s.driver
+			sc.managedPID = s.managedPID
+			sc.opts.BinaryPath = s.binaryPath
+			if !listenersReady(ctx, sc, slotWants[i]) {
+				ready = false
+				break
+			}
+		}
 		for _, child := range children {
 			p := child.cmd.Process
 			if !processAlive(p) {

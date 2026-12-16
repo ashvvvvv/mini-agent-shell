@@ -169,11 +169,13 @@ func (e *Engine) Start() error {
 		if in.Type == "vless" {
 			if ov, ok := e.opts.InboundFlows[tag]; ok && ov.Set {
 				in.Flow = strings.TrimSpace(ov.Flow)
-				byTag[tag] = in
 			} else if len(order) == 1 && e.opts.DefaultVLESSFlow.Set {
 				in.Flow = strings.TrimSpace(e.opts.DefaultVLESSFlow.Flow)
-				byTag[tag] = in
 			}
+			if in.FramedTransport && strings.EqualFold(in.Flow, "xtls-rprx-vision") {
+				in.Flow = ""
+			}
+			byTag[tag] = in
 		}
 	}
 	// R-01: Fail fast on startup if an existing forwarding rule ahead of reject
