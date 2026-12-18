@@ -46,6 +46,8 @@ type engineSlot struct {
 	binaryPath     string
 	managedPID     int
 	hasManagedArgs bool
+	routeChains    bool
+	wiredRefs      map[string]bool
 }
 
 type multiEngine []engineSlot
@@ -408,10 +410,13 @@ func hysteriaChainRoutes(v panelapi.SyncResponse, n panelapi.SyncNode) ([]core.E
 	if n.OutboundRef == "direct" {
 		seen[0] = true
 	}
-	refs := make([]string, 0, len(n.ExtraOutbounds)+len(n.ChainLinks))
+	refs := make([]string, 0, len(n.ExtraOutbounds)+len(n.ChainLinks)+1)
 	refs = append(refs, n.ExtraOutbounds...)
 	for _, link := range n.ChainLinks {
 		refs = append(refs, link.OutboundRef)
+	}
+	if n.OutboundRef != "direct" && (len(refs) > 0 || v.Outbounds["direct"].ID > 0) {
+		refs = append(refs, "direct")
 	}
 	var routes []core.EgressRoute
 	routeUsers := map[string]string{}
@@ -437,13 +442,6 @@ func hysteriaChainRoutes(v panelapi.SyncResponse, n panelapi.SyncNode) ([]core.E
 	}
 	slices.SortFunc(routes, func(a, b core.EgressRoute) int { return cmp.Compare(a.OutboundID, b.OutboundID) })
 	return routes, routeUsers, defID
-}
-func hysteriaHasRouteChains(name string, c v2Options, v panelapi.SyncResponse, n panelapi.SyncNode) bool {
-	if name != "hysteria" || c.attach || len(n.ExtraOutbounds)+len(n.ChainLinks) == 0 {
-		return false
-	}
-	routes, _, _ := hysteriaChainRoutes(v, n)
-	return len(routes) > 0
 }
 func validateChains(c v2Options, v panelapi.SyncResponse) error {
 	for _, n := range v.Nodes {
@@ -591,6 +589,7 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 			}
 		}
 		var slotProxy *egress.Server
+		var hyRouteUsers map[string]string
 		if useProxyFor(name, c, v.Agent.NodeRateMbps, g.nodes) {
 			eg := c.egress
 			if len(groups) > 1 || name != c.driver.Name() {
@@ -606,7 +605,6 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 				}
 			}
 			var hyRoutes []core.EgressRoute
-			var hyRouteUsers map[string]string
 			var hyDefID int64
 			if name == "hysteria" && !c.attach && len(g.nodes) == 1 {
 				hyRoutes, hyRouteUsers, hyDefID = hysteriaChainRoutes(v, g.nodes[0])
@@ -655,6 +653,13 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 			binaryPath:     opts.BinaryPath,
 			managedPID:     slotPID,
 			hasManagedArgs: len(opts.ManagedArgs) > 0,
+		}
+		if name == "hysteria" && !c.attach && len(g.nodes) == 1 && opts.EgressProxy != nil && len(opts.EgressProxy.Routes) > 0 {
+			slot.routeChains = true
+			slot.wiredRefs = map[string]bool{g.nodes[0].OutboundRef: true}
+			for _, ref := range hyRouteUsers {
+				slot.wiredRefs[ref] = true
+			}
 		}
 		r.engines = append(r.engines, slot)
 		if len(r.engines) == 1 {
@@ -846,11 +851,12 @@ func (r *v2Runtime) applyHot(ctx context.Context, v panelapi.SyncResponse) error
 	if !changed {
 		return nil
 	}
-	if err := validateChains(r.cfg, next); err != nil {
-		if r.active.TopologyRev == v.TopologyRev && r.active.TopologyDigest == v.TopologyDigest {
+	sameTopo := r.active.TopologyRev == v.TopologyRev && r.active.TopologyDigest == v.TopologyDigest
+	if err := r.validateHotChains(next); err != nil {
+		if sameTopo {
 			return err
 		}
-		clearUnsupportedChainLinks(r.cfg, &next)
+		r.clearUnsupportedHotChains(&next)
 	}
 	users, err := next.ResolveUsersByInbound()
 	if err != nil {
@@ -893,6 +899,70 @@ func mergeHot(old, v panelapi.SyncResponse) (panelapi.SyncResponse, bool) {
 		next.Nodes[i].UserIDs, next.Nodes[i].ChainLinks = incoming.UserIDs, links
 	}
 	return next, changed
+}
+
+func (r *v2Runtime) activeHysteriaSlot(tag string) (engineSlot, bool) {
+	for _, s := range r.activeSlots() {
+		if s.driver.Name() != "hysteria" {
+			continue
+		}
+		for _, n := range s.nodes {
+			if n.InboundTag() == tag {
+				return s, true
+			}
+		}
+	}
+	return engineSlot{}, false
+}
+
+func (r *v2Runtime) allowsHotHysteriaLink(tag string, link panelapi.ChainLink) bool {
+	if r.cfg.attach {
+		return false
+	}
+	slot, ok := r.activeHysteriaSlot(tag)
+	if !ok {
+		return true
+	}
+	return slot.routeChains && slot.wiredRefs[link.OutboundRef]
+}
+
+func (r *v2Runtime) validateHotChains(v panelapi.SyncResponse) error {
+	if err := validateChains(r.cfg, v); err != nil {
+		return err
+	}
+	for _, n := range v.Nodes {
+		if len(n.ChainLinks) == 0 {
+			continue
+		}
+		drv, err := resolveNodeDriver(r.cfg, n)
+		if err != nil {
+			return err
+		}
+		if drv.Name() == "hysteria" {
+			for _, link := range n.ChainLinks {
+				if !r.allowsHotHysteriaLink(n.InboundTag(), link) {
+					return fmt.Errorf("hysteria chain_link outbound %q is not pre-wired on active slot", link.OutboundRef)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (r *v2Runtime) clearUnsupportedHotChains(v *panelapi.SyncResponse) {
+	clearUnsupportedChainLinks(r.cfg, v)
+	for i := range v.Nodes {
+		n := &v.Nodes[i]
+		if len(n.ChainLinks) == 0 {
+			continue
+		}
+		drv, err := resolveNodeDriver(r.cfg, *n)
+		if err == nil && drv.Name() == "hysteria" {
+			n.ChainLinks = slices.DeleteFunc(slices.Clone(n.ChainLinks), func(link panelapi.ChainLink) bool {
+				return !r.allowsHotHysteriaLink(n.InboundTag(), link)
+			})
+		}
+	}
 }
 
 func clearUnsupportedChainLinks(c v2Options, v *panelapi.SyncResponse) {
@@ -1035,9 +1105,14 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 	}
 	var pollErr error
 	nodeDriver := make(map[string]string, len(r.active.Nodes))
+	slotRouteChains := make(map[string]bool, len(r.active.Nodes))
 	for _, slot := range slots {
 		for _, n := range slot.nodes {
-			nodeDriver[n.InboundTag()] = slot.driver.Name()
+			tag := n.InboundTag()
+			nodeDriver[tag] = slot.driver.Name()
+			if slot.routeChains {
+				slotRouteChains[tag] = true
+			}
 		}
 		if slot.engine != nil && slot.driver.Name() != "ssh" {
 			sampleCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1072,7 +1147,7 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 		key := n.Key()
 		if tagged {
 			key += "@" + suffix
-		} else if n.OutboundRef != "direct" && !dynamicUsersFor(drvName, r.cfg) && drvName != "ssh" && !hysteriaHasRouteChains(drvName, r.cfg, r.active, n) {
+		} else if n.OutboundRef != "direct" && !dynamicUsersFor(drvName, r.cfg) && drvName != "ssh" && !slotRouteChains[inbound] {
 			// Static frontends report untagged cumulative counters. For dynamic
 			// sessions the absence of a suffix already means a free route.
 			key = core.TrafficTag(key, r.active.Outbounds[n.OutboundRef].ID)

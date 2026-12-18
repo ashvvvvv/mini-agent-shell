@@ -159,20 +159,29 @@ func TestManagedHysteriaAllowsUserChainsAndBilling(t *testing.T) {
 	n.NodeType = "hysteria"
 	n.Tag = "ssh-41-in" // lifecycleEngine's fixed stats tag
 	n.OutboundRef = "main"
-	n.ExtraOutbounds = []string{"ss", "direct"}
+	n.ExtraOutbounds = []string{"ss"}
 	n.ChainLinks = []panelapi.ChainLink{{UserID: 1, OutboundRef: "ss"}}
 	n.Hysteria = &panelapi.HysteriaConfig{Version: 2, ServerName: "example.org"}
 	var plan routingPlan
 	_, err = r.render(t.Context(), v, &plan)
 	must(t, err)
 
+	// Non-direct default with extra outbounds automatically pre-wires "direct" (rt_0) for hot chain links.
 	routes, routeUsers, defID := hysteriaChainRoutes(v, *n)
 	if defID != 20 || len(routes) != 2 || routes[0].OutboundID != 0 || routes[1].OutboundID != 21 || routeUsers["rt_21"] != "ss" || routeUsers["rt_0"] != "direct" {
 		t.Fatalf("unexpected hysteriaChainRoutes: routes=%+v users=%+v def=%d", routes, routeUsers, defID)
 	}
 
+	eng := &lifecycleEngine{hook: r.hook}
 	r.active = v
-	r.engine = &lifecycleEngine{hook: r.hook}
+	r.engine = eng
+	r.engines = []engineSlot{{
+		driver:      c.driver,
+		nodes:       v.Nodes,
+		engine:      eng,
+		routeChains: true,
+		wiredRefs:   map[string]bool{"main": true, "ss": true, "direct": true},
+	}}
 	by, err := v.ResolveUsersByInbound()
 	must(t, err)
 	must(t, r.users.ApplyEngineByInbound(nil, by))
@@ -187,5 +196,56 @@ func TestManagedHysteriaAllowsUserChainsAndBilling(t *testing.T) {
 	p := r.box.State.Pending
 	if len(p) != 3 || p["hysteria:41@20"][1] != [2]int64{10, 0} || p["hysteria:41@21"][1] != [2]int64{0, 25} || p["hysteria:41"][1] != [2]int64{10, 0} {
 		t.Fatalf("unexpected pending billing: %+v", p)
+	}
+}
+
+func TestHysteriaHotChainRejectsUnwiredAndPreservesBilling(t *testing.T) {
+	c := testOptions(t, "hysteria")
+	c.attach = false
+	c.cert, c.key = "cert.pem", "key.pem"
+	r, err := newV2(t.Context(), c)
+	must(t, err)
+
+	base := companionTopology()
+	base.Outbounds["direct"] = panelapi.OutboundSpec{ID: 0, Type: "direct"}
+	base.Users = append(base.Users, panelapi.User{ID: 2, UUID: "revoke"})
+	base.Nodes[0].NodeType = "hysteria"
+	base.Nodes[0].Tag = "ssh-41-in"
+	base.Nodes[0].OutboundRef = "main"
+	base.Nodes[0].ExtraOutbounds = nil
+	base.Nodes[0].UserIDs = []int{1, 2}
+	base.Nodes[0].Hysteria = &panelapi.HysteriaConfig{Version: 2, ServerName: "example.org"}
+	must(t, r.slots.WriteCandidate(base))
+	must(t, r.slots.PromoteCandidate())
+
+	eng := &lifecycleEngine{hook: r.hook}
+	r.active = base
+	r.engine = eng
+	r.engines = []engineSlot{{driver: c.driver, nodes: base.Nodes, engine: eng, routeChains: false}}
+	by, err := base.ResolveUsersByInbound()
+	must(t, err)
+	must(t, r.users.ApplyEngineByInbound(eng, by))
+
+	// Same topology hot-adding an unwired "direct" link must be rejected.
+	hotBad := base
+	hotBad.UsersRev = "u2"
+	hotBad.Nodes = slices.Clone(base.Nodes)
+	hotBad.Nodes[0].ChainLinks = []panelapi.ChainLink{{UserID: 1, OutboundRef: "direct"}}
+	if err := r.applyHot(t.Context(), hotBad); err == nil {
+		t.Fatal("expected unwired hot hysteria chain_link to be rejected")
+	}
+
+	// Because slot.routeChains is false, untagged traffic must still bill under default @20.
+	must(t, r.sample(t.Context(), false))
+	if p := r.box.State.Pending; len(p) != 1 || p["hysteria:41@20"][1] != [2]int64{7, 0} {
+		t.Fatalf("unwired slot billing flipped: %+v", p)
+	}
+
+	// Failed-revision fallback (newer TopologyRev) strips unwired chain links while revoking removed users.
+	hotBad.TopologyRev++
+	hotBad.Nodes[0].UserIDs = []int{1}
+	must(t, r.applyHot(t.Context(), hotBad))
+	if len(r.active.Nodes[0].ChainLinks) != 0 || r.users.IsActive("revoke") || !r.users.IsActive("sample") {
+		t.Fatalf("fallback failed to strip unwired link or revoke user: %+v", r.active.Nodes[0])
 	}
 }

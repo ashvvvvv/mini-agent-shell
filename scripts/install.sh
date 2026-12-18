@@ -133,6 +133,15 @@ EOF
 log() { echo "[mini-agent-shell] $*"; }
 die() { echo "[mini-agent-shell] ERROR: $*" >&2; exit 1; }
 
+CLEANUP_DIRS=()
+cleanup_tmpdirs() {
+  local d
+  for d in "${CLEANUP_DIRS[@]:-}"; do
+    [ -n "$d" ] && rm -rf "$d"
+  done
+}
+trap cleanup_tmpdirs EXIT
+
 require_root() {
   if [ "$(id -u)" -ne 0 ]; then
     die "Please run as root (e.g. via sudo)."
@@ -168,7 +177,7 @@ download_binary() {
   local arch="$1"
   local tmpdir
   tmpdir="$(mktemp -d)"
-  trap 'rm -rf "${tmpdir:-}"' RETURN
+  CLEANUP_DIRS+=("$tmpdir")
 
   local asset="mini-agent-shell-linux-${arch}"
   local base_url
@@ -242,10 +251,11 @@ install_patched_mita() {
   check_cmd sha256sum || die "sha256sum is required to verify patched mita."
   local tmpdir
   tmpdir="$(mktemp -d)"
-  trap 'rm -rf "${tmpdir:-}"' RETURN
+  CLEANUP_DIRS+=("$tmpdir")
 
   local rel_tag="mita-patched-latest"
   if [ -n "$MITA_VERSION" ] && [ "$MITA_VERSION" != "latest" ]; then
+    [[ "$MITA_VERSION" =~ ^[0-9A-Za-z._-]+$ ]] || die "Invalid --mita-version: ${MITA_VERSION}"
     case "$MITA_VERSION" in
       mita-patched-*) rel_tag="$MITA_VERSION" ;;
       v*) rel_tag="mita-patched-${MITA_VERSION}" ;;
@@ -277,11 +287,13 @@ install_patched_mita() {
     fi
   fi
 
+  if [ -L "$target" ]; then
+    target="$(readlink -f "$target")" || die "Failed to resolve symlink for ${target}"
+  fi
+
   local was_active=0
   if check_cmd systemctl && systemctl is-active --quiet mita.service 2>/dev/null; then
     was_active=1
-    log "Stopping mita.service before replacing ${target} ..."
-    systemctl stop mita.service
   fi
 
   install -d -m 0755 "$(dirname "$target")"
@@ -290,7 +302,7 @@ install_patched_mita() {
   log "Installed patched mita to ${target}"
 
   if [ "$was_active" -eq 1 ]; then
-    systemctl start mita.service
+    systemctl restart mita.service
     log "Restarted mita.service"
   elif check_cmd systemctl && ! systemctl cat mita.service >/dev/null 2>&1; then
     log "NOTE: mita.service is not installed yet; install the official mita .deb/.rpm once if you need its systemd unit, then re-run --install-patched-mita."
@@ -589,10 +601,12 @@ check_cmd curl || die "'curl' is required."
 case "$MODE" in
   binary-only)
     arch="$(detect_arch)"
+    [ "$INSTALL_PATCHED_MITA" -eq 1 ] && install_patched_mita "$arch"
     download_binary "$arch"
     "${BIN_PATH}" adapters
     ;;
   upgrade)
+    [ "$INSTALL_PATCHED_MITA" -eq 1 ] && install_patched_mita "$(detect_arch)"
     upgrade_services
     ;;
   uninstall)

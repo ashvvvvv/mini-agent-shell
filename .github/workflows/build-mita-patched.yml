@@ -44,6 +44,11 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
+          UPSTREAM_LATEST="$(gh api repos/enfein/mieru/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')"
+          if [[ ! "${UPSTREAM_LATEST}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Failed to resolve stable enfein/mieru release tag (got: ${UPSTREAM_LATEST})"
+            exit 1
+          fi
           if [ -n "${INPUT_VERSION}" ]; then
             TAG="${INPUT_VERSION}"
             if [[ ! "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -51,20 +56,22 @@ jobs:
               exit 1
             fi
           else
-            TAG="$(gh api repos/enfein/mieru/releases/latest --jq 'select(.draft == false and .prerelease == false) | .tag_name')"
-            if [[ ! "${TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-              echo "::error::Failed to resolve stable enfein/mieru release tag (got: ${TAG})"
-              exit 1
-            fi
+            TAG="${UPSTREAM_LATEST}"
           fi
           REL_TAG="mita-patched-${TAG}"
+          IS_LATEST="false"
+          if [ "${TAG}" = "${UPSTREAM_LATEST}" ]; then
+            IS_LATEST="true"
+          fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "rel_tag=${REL_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "upstream_latest=${UPSTREAM_LATEST}" >> "${GITHUB_OUTPUT}"
+          echo "is_latest=${IS_LATEST}" >> "${GITHUB_OUTPUT}"
           if [ "${FORCE}" != "true" ] && gh release view "${REL_TAG}" >/dev/null 2>&1; then
             echo "Release ${REL_TAG} already exists; skipping build."
             echo "should_build=false" >> "${GITHUB_OUTPUT}"
           else
-            echo "Building ${REL_TAG} from enfein/mieru@${TAG}..."
+            echo "Building ${REL_TAG} from enfein/mieru@${TAG} (upstream latest: ${UPSTREAM_LATEST})..."
             echo "should_build=true" >> "${GITHUB_OUTPUT}"
           fi
 
@@ -72,7 +79,7 @@ jobs:
         if: steps.upstream.outputs.should_build == 'true'
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version-file: go.mod
 
       - name: Clone upstream mieru and apply $USER passthrough patch
         if: steps.upstream.outputs.should_build == 'true'
@@ -114,6 +121,8 @@ jobs:
           TAG: ${{ steps.upstream.outputs.tag }}
           REL_TAG: ${{ steps.upstream.outputs.rel_tag }}
           UPDATE_LATEST: ${{ github.event_name == 'schedule' && 'true' || (inputs.update_latest && 'true' || 'false') }}
+          IS_LATEST: ${{ steps.upstream.outputs.is_latest }}
+          UPSTREAM_LATEST: ${{ steps.upstream.outputs.upstream_latest }}
           TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -142,6 +151,9 @@ jobs:
             local rtag="$1"
             local title="$2"
             if gh release view "${rtag}" >/dev/null 2>&1; then
+              if [ "${rtag}" = "mita-patched-latest" ]; then
+                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${rtag}" -f sha="${TARGET_SHA}" -F force=true >/dev/null
+              fi
               gh release upload "${rtag}" "${ASSETS[@]}" --clobber
               gh release edit "${rtag}" --title "${title}" --notes-file dist/NOTES.md --latest=false
             else
@@ -155,6 +167,8 @@ jobs:
 
           publish_release "${REL_TAG}" "Patched mita ${TAG} (enfein/mieru)"
 
-          if [ "${UPDATE_LATEST}" = "true" ]; then
+          if [ "${UPDATE_LATEST}" = "true" ] && [ "${IS_LATEST}" = "true" ]; then
             publish_release "mita-patched-latest" "Patched mita latest (currently ${TAG})"
+          elif [ "${UPDATE_LATEST}" = "true" ]; then
+            echo "Skipping mita-patched-latest: ${TAG} does not match upstream latest ${UPSTREAM_LATEST}."
           fi

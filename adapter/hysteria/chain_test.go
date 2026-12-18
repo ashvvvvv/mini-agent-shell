@@ -20,23 +20,26 @@ import (
 
 func TestParseHysteriaVersion(t *testing.T) {
 	cases := []struct {
-		out    string
-		wantOK bool
-		maj    int
-		min    int
-		pat    int
+		out     string
+		wantOK  bool
+		maj     int
+		min     int
+		pat     int
+		wantPre bool
 	}{
-		{"Hysteria 2\nVersion:\tv2.14.1\nOS: linux\n", true, 2, 14, 1},
-		{"Version: app/v2.14.0\n", true, 2, 14, 0},
-		{"Version: 2.13.9", true, 2, 13, 9},
-		{"Version: v2.14.0-rc1", true, 2, 14, 0},
-		{"Version:\tUnknown\n", false, 0, 0, 0},
-		{"", false, 0, 0, 0},
+		{"Hysteria 2\nVersion:\tv2.14.1\nOS: linux\n", true, 2, 14, 1, false},
+		{"Version: app/v2.14.0\n", true, 2, 14, 0, false},
+		{"Version: my-build/v2.14.0\n", true, 2, 14, 0, false},
+		{"Version: v2.14.0+deb13-1\n", true, 2, 14, 0, false},
+		{"Version: 2.13.9", true, 2, 13, 9, false},
+		{"Version: v2.14.0-rc1", true, 2, 14, 0, true},
+		{"Version:\tUnknown\n", false, 0, 0, 0, false},
+		{"", false, 0, 0, 0, false},
 	}
 	for _, tc := range cases {
-		maj, min, pat, _, ok := parseHysteriaVersion(tc.out)
-		if ok != tc.wantOK || (ok && (maj != tc.maj || min != tc.min || pat != tc.pat)) {
-			t.Fatalf("parseHysteriaVersion(%q) = (%d,%d,%d,%v), want (%d,%d,%d,%v)", tc.out, maj, min, pat, ok, tc.maj, tc.min, tc.pat, tc.wantOK)
+		maj, min, pat, _, pre, ok := parseHysteriaVersion(tc.out)
+		if ok != tc.wantOK || (ok && (maj != tc.maj || min != tc.min || pat != tc.pat || pre != tc.wantPre)) {
+			t.Fatalf("parseHysteriaVersion(%q) = (%d,%d,%d,pre=%v,%v), want (%d,%d,%d,pre=%v,%v)", tc.out, maj, min, pat, pre, ok, tc.maj, tc.min, tc.pat, tc.wantPre, tc.wantOK)
 		}
 	}
 }
@@ -109,6 +112,36 @@ func TestInjectEgressRoutesExprACL(t *testing.T) {
 			t.Fatalf("missing outbound %q in %v", want, names)
 		}
 	}
+
+	// Idempotent re-injection over shell-managed acl.rules preserves legacy reject once.
+	out2, err := injectEgressAndMetaIntoJSONConfig(out, "http://127.0.0.1:18080/auth", ep, core.HY2Tuning{})
+	if err != nil {
+		t.Fatalf("re-inject failed: %v", err)
+	}
+	if string(out2) != string(out) {
+		t.Fatalf("re-injection was not idempotent:\nwant:\n%s\ngot:\n%s", out, out2)
+	}
+
+	// Switching back to non-chain mode removes acl.rules and restores acl.inline.
+	epNoRoutes := *ep
+	epNoRoutes.Routes = nil
+	outInline, err := injectEgressAndMetaIntoJSONConfig(out2, "http://127.0.0.1:18080/auth", &epNoRoutes, core.HY2Tuning{})
+	if err != nil {
+		t.Fatalf("downgrade to inline ACL failed: %v", err)
+	}
+	cfg.ACL.Inline, cfg.ACL.Rules = nil, nil
+	if err := json.Unmarshal(outInline, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.ACL.Rules) != 0 || !slices.Equal(cfg.ACL.Inline, []string{"reject(10.0.0.0/8)", "mini-agent-shell-egress(all)"}) {
+		t.Fatalf("unexpected downgraded ACL: %+v", cfg.ACL)
+	}
+
+	// User-authored acl.rules must still be rejected.
+	userACL := []byte(`{"listen":":8443","acl":{"rules":[{"outbound":"warp","match":"dst.port == 443"}]}}`)
+	if _, err := injectEgressAndMetaIntoJSONConfig(userACL, "http://127.0.0.1:18080/auth", ep, core.HY2Tuning{}); err == nil {
+		t.Fatal("expected user-authored acl.rules to be rejected")
+	}
 }
 
 func TestHysteriaStartRejectsOldVersionOrAttachForChains(t *testing.T) {
@@ -150,6 +183,26 @@ func TestHysteriaStartRejectsOldVersionOrAttachForChains(t *testing.T) {
 	}
 	if err := managedEng.Start(); !errors.Is(err, ErrUnsupportedChainVersion) {
 		t.Fatalf("expected ErrUnsupportedChainVersion, got %v", err)
+	}
+
+	// -exec-start without explicit -core-bin must be rejected instead of probing $PATH.
+	execEng, err := NewEngine(core.AttachOptions{
+		ConfigPath:  cfgPath,
+		ExecStart:   "/opt/hysteria/hysteria server -c " + cfgPath,
+		EgressProxy: ep,
+	}, core.NewTrafficHook(core.NewUserManager(0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := execEng.Start(); err == nil || !strings.Contains(err.Error(), "-core-bin") {
+		t.Fatalf("expected -core-bin requirement error, got %v", err)
+	}
+
+	// Canceled/timed-out context must surface ctx.Err() directly, not ErrUnsupportedChainVersion.
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := requireMinVersion(canceled, "nonexistent-hysteria-bin", 2, 14); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
 

@@ -174,6 +174,9 @@ func (e *Engine) Start() error {
 		}
 		bin := strings.TrimSpace(e.opts.BinaryPath)
 		if bin == "" {
+			if strings.TrimSpace(e.opts.ExecStart) != "" && len(e.opts.ManagedArgs) == 0 {
+				return fmt.Errorf("standalone hysteria per-user chain routing with -exec-start requires explicit -core-bin")
+			}
 			bin = "hysteria"
 		}
 		if err := checkHysteriaVersionFn(e.opts.StartContext(), bin, 2, 14); err != nil {

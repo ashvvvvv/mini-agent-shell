@@ -38,22 +38,25 @@ var checkHysteriaVersionFn = requireMinVersion
 func requireMinVersion(ctx context.Context, bin string, wantMajor, wantMinor int) error {
 	out, err := exec.CommandContext(ctx, bin, "version").CombinedOutput()
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("%w: failed to run %q version: %v", ErrUnsupportedChainVersion, bin, err)
 	}
-	major, minor, patch, raw, ok := parseHysteriaVersion(string(out))
+	major, minor, patch, raw, isPre, ok := parseHysteriaVersion(string(out))
 	if !ok {
 		return fmt.Errorf("%w: unable to parse version from %q output", ErrUnsupportedChainVersion, bin)
 	}
 	if major < wantMajor || (major == wantMajor && minor < wantMinor) {
 		return fmt.Errorf("%w (got %s)", ErrUnsupportedChainVersion, raw)
 	}
-	if major == wantMajor && minor == wantMinor && patch == 0 && strings.Contains(raw, "-") {
+	if major == wantMajor && minor == wantMinor && patch == 0 && isPre {
 		return fmt.Errorf("%w (got prerelease %s)", ErrUnsupportedChainVersion, raw)
 	}
 	return nil
 }
 
-func parseHysteriaVersion(output string) (major, minor, patch int, raw string, ok bool) {
+func parseHysteriaVersion(output string) (major, minor, patch int, raw string, isPrerelease, ok bool) {
 	for line := range strings.SplitSeq(output, "\n") {
 		trimmed := strings.TrimSpace(line)
 		val, found := strings.CutPrefix(trimmed, "Version:")
@@ -66,30 +69,34 @@ func parseHysteriaVersion(output string) (major, minor, patch int, raw string, o
 			v = v[i+1:]
 		}
 		v = strings.TrimPrefix(v, "v")
+		if i := strings.IndexByte(v, '+'); i >= 0 {
+			v = v[:i]
+		}
 		corePart := v
-		if i := strings.IndexAny(corePart, "-+"); i >= 0 {
+		if i := strings.IndexByte(corePart, '-'); i >= 0 {
+			isPrerelease = true
 			corePart = corePart[:i]
 		}
 		parts := strings.Split(corePart, ".")
 		if len(parts) < 2 {
-			return 0, 0, 0, raw, false
+			return 0, 0, 0, raw, false, false
 		}
 		maj, err1 := strconv.Atoi(parts[0])
 		min, err2 := strconv.Atoi(parts[1])
 		if err1 != nil || err2 != nil || maj < 0 || min < 0 {
-			return 0, 0, 0, raw, false
+			return 0, 0, 0, raw, false, false
 		}
 		var pat int
 		if len(parts) >= 3 {
 			p, err3 := strconv.Atoi(parts[2])
 			if err3 != nil || p < 0 {
-				return 0, 0, 0, raw, false
+				return 0, 0, 0, raw, false, false
 			}
 			pat = p
 		}
-		return maj, min, pat, raw, true
+		return maj, min, pat, raw, isPrerelease, true
 	}
-	return 0, 0, 0, "", false
+	return 0, 0, 0, "", false, false
 }
 
 type parsedOutbound struct {
@@ -739,7 +746,7 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 		// previous mini-agent-shell-egress entry, and ensure direct fallback exists.
 		existingOuts, _ := cfg["outbounds"].([]any)
 		mergedOuts := make([]any, 0, len(existingOuts)+2)
-		hasDirect := false
+		var directEntry any
 		for _, item := range existingOuts {
 			if m, ok := item.(map[string]any); ok {
 				name, _ := m["name"].(string)
@@ -747,7 +754,8 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 					continue
 				}
 				if name == "direct" {
-					hasDirect = true
+					directEntry = item
+					continue
 				}
 			}
 			mergedOuts = append(mergedOuts, item)
@@ -769,7 +777,9 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 				"socks5": rSocks,
 			})
 		}
-		if !hasDirect {
+		if directEntry != nil {
+			mergedOuts = append(mergedOuts, directEntry)
+		} else {
 			mergedOuts = append(mergedOuts, map[string]any{"name": "direct", "type": "direct"})
 		}
 		cfg["outbounds"] = mergedOuts
@@ -777,6 +787,7 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 		// Merge ACL semantically: NEVER clobber external acl.file or existing
 		// reject(...) security rules. Keep all existing reject / custom rules
 		// BEFORE our catch-all egress rule, replacing only trailing direct(all)/default(all).
+		var recoveredLegacy []string
 		aclObj, _ := cfg["acl"].(map[string]any)
 		if aclObj != nil {
 			if filePath, _ := aclObj["file"].(string); strings.TrimSpace(filePath) != "" {
@@ -786,13 +797,18 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 				return nil, fmt.Errorf("hysteria config uses Hysteria v2.14+ acl.rulesFile %q; refusing to overwrite existing ACL automatically — configure outbound %s manually", rulesFile, egressOutboundName)
 			}
 			if rawRules, ok := aclObj["rules"].([]any); ok && len(rawRules) > 0 {
-				return nil, fmt.Errorf("hysteria config uses Hysteria v2.14+ acl.rules; refusing to overwrite existing ACL automatically — configure outbound %s manually", egressOutboundName)
+				var managed bool
+				recoveredLegacy, managed = extractShellManagedACLRules(rawRules)
+				if !managed {
+					return nil, fmt.Errorf("hysteria config uses Hysteria v2.14+ acl.rules; refusing to overwrite existing ACL automatically — configure outbound %s manually", egressOutboundName)
+				}
 			}
 		} else {
 			aclObj = map[string]any{}
 		}
 		rawInline, _ := aclObj["inline"].([]any)
-		mergedInline := make([]string, 0, len(rawInline)+1)
+		mergedInline := make([]string, 0, len(recoveredLegacy)+len(rawInline)+1)
+		mergedInline = append(mergedInline, recoveredLegacy...)
 		for _, item := range rawInline {
 			rule, ok := item.(string)
 			if !ok {
@@ -829,6 +845,7 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 			aclObj["rules"] = rules
 		} else {
 			mergedInline = append(mergedInline, egressOutboundName+"(all)")
+			delete(aclObj, "rules")
 			aclObj["inline"] = mergedInline
 		}
 		cfg["acl"] = aclObj
@@ -838,4 +855,40 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 		return nil, err
 	}
 	return append(data, '\n'), nil
+}
+
+// extractShellManagedACLRules reports whether every entry in rawRules was
+// emitted by mini-agent-shell (shell-managed egress outbound or wrapped legacy
+// inline rule) and returns any recovered legacy rules in order.
+func extractShellManagedACLRules(rawRules []any) ([]string, bool) {
+	var legacy []string
+	for _, item := range rawRules {
+		m, ok := item.(map[string]any)
+		if !ok || len(m) == 0 {
+			return nil, false
+		}
+		if leg, hasLeg := m["legacy"].(string); hasLeg {
+			if len(m) != 1 || strings.TrimSpace(leg) == "" {
+				return nil, false
+			}
+			legacy = append(legacy, strings.TrimSpace(leg))
+			continue
+		}
+		if _, hasFile := m["legacyFile"]; hasFile {
+			return nil, false
+		}
+		if _, hasHijack := m["hijack"]; hasHijack {
+			return nil, false
+		}
+		ob, _ := m["outbound"].(string)
+		if ob != egressOutboundName && !strings.HasPrefix(ob, egressRouteOutboundPrefix) {
+			return nil, false
+		}
+		for k := range m {
+			if k != "outbound" && k != "match" {
+				return nil, false
+			}
+		}
+	}
+	return legacy, true
 }
