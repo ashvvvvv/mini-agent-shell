@@ -93,6 +93,7 @@ type Server struct {
 	defaultUpstream upstreamDialer
 	upstreams       map[string]upstreamDialer
 	defaults        map[string]string
+	routeUsers      map[string]string
 	ln              net.Listener
 	host            string
 	port            int
@@ -183,6 +184,23 @@ func (s *Server) SetUpstreams(routes, defaults map[string]string) error {
 	s.upstreamMu.Lock()
 	s.upstreams, s.defaults = next, maps.Clone(defaults)
 	s.upstreamMu.Unlock()
+	return nil
+}
+
+// SetRouteUsers binds static SOCKS5 usernames (sharing the server password) to
+// named upstream refs for static-egress cores that dispatch routes via ACL.
+func (s *Server) SetRouteUsers(routes map[string]string) error {
+	if len(routes) > 0 && s.password == "" {
+		return fmt.Errorf("route users require authenticated egress server")
+	}
+	s.upstreamMu.Lock()
+	defer s.upstreamMu.Unlock()
+	for user, ref := range routes {
+		if user == "" || user == s.username || s.upstreams[ref] == nil {
+			return fmt.Errorf("invalid egress route user %q -> %q", user, ref)
+		}
+	}
+	s.routeUsers = maps.Clone(routes)
 	return nil
 }
 func (s *Server) upstreamFor(tag string) upstreamDialer {
@@ -390,6 +408,24 @@ func (s *Server) authenticateUserPass(conn net.Conn) (authIdentity, error) {
 			return authIdentity{}, err
 		}
 		return authIdentity{rawUser: userStr, isDynamic: false}, nil
+	}
+
+	s.upstreamMu.RLock()
+	routeRef, isRouteUser := s.routeUsers[userStr]
+	var routeUp upstreamDialer
+	if isRouteUser {
+		routeUp = s.upstreams[routeRef]
+	}
+	s.upstreamMu.RUnlock()
+	if isRouteUser {
+		if routeUp == nil {
+			_, _ = conn.Write([]byte{socks5UserPassVersion, 0x01})
+			return authIdentity{}, fmt.Errorf("unavailable egress route")
+		}
+		if _, err := conn.Write([]byte{socks5UserPassVersion, 0x00}); err != nil {
+			return authIdentity{}, err
+		}
+		return authIdentity{rawUser: userStr, upstream: routeUp, isDynamic: false}, nil
 	}
 
 	if s.opts.AllowDynamicUsers && s.hook != nil && s.hook.Users() != nil {

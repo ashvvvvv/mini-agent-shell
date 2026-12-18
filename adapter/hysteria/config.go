@@ -1,14 +1,19 @@
 package hysteria
 
 import (
+	"cmp"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,9 +24,73 @@ const (
 	defaultInboundTag  = "hy2-in"
 	defaultAuthListen  = "127.0.0.1:18080"
 	defaultAuthPath    = "/auth"
-	defaultStatsListen = "127.0.0.1:9999"
-	egressOutboundName = "mini-agent-shell-egress"
+	defaultStatsListen        = "127.0.0.1:9999"
+	egressOutboundName        = "mini-agent-shell-egress"
+	egressRouteOutboundPrefix = "mini-agent-shell-egress-ob-"
 )
+
+// ErrUnsupportedChainVersion indicates the host hysteria binary is older than
+// v2.14.0 (which introduced expr-based acl.rules matching auth.id).
+var ErrUnsupportedChainVersion = errors.New("hysteria per-user chain routing requires Hysteria v2.14.0+")
+
+var checkHysteriaVersionFn = requireMinVersion
+
+func requireMinVersion(ctx context.Context, bin string, wantMajor, wantMinor int) error {
+	out, err := exec.CommandContext(ctx, bin, "version").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: failed to run %q version: %v", ErrUnsupportedChainVersion, bin, err)
+	}
+	major, minor, patch, raw, ok := parseHysteriaVersion(string(out))
+	if !ok {
+		return fmt.Errorf("%w: unable to parse version from %q output", ErrUnsupportedChainVersion, bin)
+	}
+	if major < wantMajor || (major == wantMajor && minor < wantMinor) {
+		return fmt.Errorf("%w (got %s)", ErrUnsupportedChainVersion, raw)
+	}
+	if major == wantMajor && minor == wantMinor && patch == 0 && strings.Contains(raw, "-") {
+		return fmt.Errorf("%w (got prerelease %s)", ErrUnsupportedChainVersion, raw)
+	}
+	return nil
+}
+
+func parseHysteriaVersion(output string) (major, minor, patch int, raw string, ok bool) {
+	for line := range strings.SplitSeq(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		val, found := strings.CutPrefix(trimmed, "Version:")
+		if !found {
+			continue
+		}
+		raw = strings.TrimSpace(val)
+		v := raw
+		if i := strings.LastIndex(v, "/"); i >= 0 {
+			v = v[i+1:]
+		}
+		v = strings.TrimPrefix(v, "v")
+		corePart := v
+		if i := strings.IndexAny(corePart, "-+"); i >= 0 {
+			corePart = corePart[:i]
+		}
+		parts := strings.Split(corePart, ".")
+		if len(parts) < 2 {
+			return 0, 0, 0, raw, false
+		}
+		maj, err1 := strconv.Atoi(parts[0])
+		min, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || maj < 0 || min < 0 {
+			return 0, 0, 0, raw, false
+		}
+		var pat int
+		if len(parts) >= 3 {
+			p, err3 := strconv.Atoi(parts[2])
+			if err3 != nil || p < 0 {
+				return 0, 0, 0, raw, false
+			}
+			pat = p
+		}
+		return maj, min, pat, raw, true
+	}
+	return 0, 0, 0, "", false
+}
 
 type parsedOutbound struct {
 	Name           string
@@ -674,7 +743,7 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 		for _, item := range existingOuts {
 			if m, ok := item.(map[string]any); ok {
 				name, _ := m["name"].(string)
-				if name == egressOutboundName {
+				if name == egressOutboundName || strings.HasPrefix(name, egressRouteOutboundPrefix) {
 					continue
 				}
 				if name == "direct" {
@@ -684,6 +753,22 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 			mergedOuts = append(mergedOuts, item)
 		}
 		mergedOuts = append(mergedOuts, egressOutbound)
+		routes := slices.Clone(ep.Routes)
+		slices.SortFunc(routes, func(a, b core.EgressRoute) int { return cmp.Compare(a.OutboundID, b.OutboundID) })
+		for _, r := range routes {
+			rSocks := map[string]any{
+				"addr": net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port)),
+			}
+			if r.Username != "" && ep.Password != "" {
+				rSocks["username"] = r.Username
+				rSocks["password"] = ep.Password
+			}
+			mergedOuts = append(mergedOuts, map[string]any{
+				"name":   egressRouteOutboundPrefix + strconv.FormatInt(r.OutboundID, 10),
+				"type":   "socks5",
+				"socks5": rSocks,
+			})
+		}
 		if !hasDirect {
 			mergedOuts = append(mergedOuts, map[string]any{"name": "direct", "type": "direct"})
 		}
@@ -717,7 +802,7 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 			if trimmedRule == "" {
 				continue
 			}
-			if strings.HasPrefix(trimmedRule, egressOutboundName+"(") {
+			if strings.HasPrefix(trimmedRule, egressOutboundName+"(") || strings.HasPrefix(trimmedRule, egressRouteOutboundPrefix) {
 				continue
 			}
 			// Replace unconditional catch-all direct(all) / default(all) with our egress hub.
@@ -727,8 +812,25 @@ func injectEgressAndMetaIntoJSONConfig(raw []byte, authURL string, ep *core.Egre
 			}
 			mergedInline = append(mergedInline, trimmedRule)
 		}
-		mergedInline = append(mergedInline, egressOutboundName+"(all)")
-		aclObj["inline"] = mergedInline
+		if len(routes) > 0 {
+			rules := make([]any, 0, len(mergedInline)+len(routes)+1)
+			for _, rule := range mergedInline {
+				rules = append(rules, map[string]any{"legacy": rule})
+			}
+			for _, r := range routes {
+				idStr := strconv.FormatInt(r.OutboundID, 10)
+				rules = append(rules, map[string]any{
+					"outbound": egressRouteOutboundPrefix + idStr,
+					"match":    fmt.Sprintf(`auth.id endsWith "@%s"`, idStr),
+				})
+			}
+			rules = append(rules, map[string]any{"outbound": egressOutboundName})
+			delete(aclObj, "inline")
+			aclObj["rules"] = rules
+		} else {
+			mergedInline = append(mergedInline, egressOutboundName+"(all)")
+			aclObj["inline"] = mergedInline
+		}
 		cfg["acl"] = aclObj
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")

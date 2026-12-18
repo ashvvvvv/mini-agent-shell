@@ -130,3 +130,90 @@ func TestChainRoutesAndSharedLimiters(t *testing.T) {
 		t.Fatal("alias revocation affected base or failed")
 	}
 }
+
+func TestStaticRouteUsersDispatchWithoutDoubleCounting(t *testing.T) {
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tcp, _, cleanup := startEchoServers(t)
+	defer cleanup()
+
+	boundHook := core.NewTrafficHook(nil)
+	boundUp, err := StartServer(Options{Username: "b", Password: "pw", InboundTag: "m", AccountTraffic: true}, boundHook)
+	check(err)
+	defer boundUp.Close()
+
+	selHook := core.NewTrafficHook(nil)
+	selUp, err := StartServer(Options{Username: "s", Password: "pw", InboundTag: "m", AccountTraffic: true}, selHook)
+	check(err)
+	defer selUp.Close()
+
+	// Unauthenticated server must reject SetRouteUsers.
+	unauth, err := StartServer(Options{}, nil)
+	check(err)
+	defer unauth.Close()
+	if err := unauth.SetRouteUsers(map[string]string{"rt_11": "selected"}); err == nil {
+		t.Fatal("expected error for unauthenticated SetRouteUsers")
+	}
+
+	hook := core.NewTrafficHook(core.NewUserManager(0))
+	srv, err := StartServer(Options{RequireAuth: true, InboundTag: "hy"}, hook)
+	check(err)
+	defer srv.Close()
+	check(srv.SetUpstreams(map[string]string{
+		"bound":    "socks5://b:pw@" + boundUp.Addr(),
+		"selected": "socks5://s:pw@" + selUp.Addr(),
+	}, map[string]string{"hy": "bound"}))
+	if err := srv.SetRouteUsers(map[string]string{"rt_11": "missing"}); err == nil {
+		t.Fatal("expected error for unknown upstream ref")
+	}
+	check(srv.SetRouteUsers(map[string]string{"rt_11": "selected"}))
+
+	ep := srv.Endpoint()
+	if c, status := dialSocks5WithCreds(t, srv.Addr(), "rt_11", "wrong"); status == 0 {
+		c.Close()
+		t.Fatal("accepted wrong password for route user")
+	}
+	send := func(user, payload string) {
+		t.Helper()
+		c, status := dialSocks5WithCreds(t, srv.Addr(), user, ep.Password)
+		if status != 0 {
+			t.Fatalf("user %q auth status %d", user, status)
+		}
+		defer c.Close()
+		check(c.SetDeadline(time.Now().Add(4 * time.Second)))
+		socks5Connect(t, c, tcp)
+		_, err := c.Write([]byte(payload))
+		check(err)
+		buf := make([]byte, len(payload))
+		_, err = io.ReadFull(c, buf)
+		check(err)
+		if string(buf) != payload {
+			t.Fatalf("got %q, want %q", buf, payload)
+		}
+	}
+	send(ep.Username, "123")
+	send("rt_11", "ABCD")
+	srv.Drain()
+
+	if snap := hook.Snapshot(false); len(snap) != 0 {
+		t.Fatalf("expected no double counting on shell hook, got %+v", snap)
+	}
+	for name, h := range map[string]*core.TrafficHook{"b": boundHook, "s": selHook} {
+		want := int64(3)
+		if name == "s" {
+			want = 4
+		}
+		for until := time.Now().Add(time.Second); ; time.Sleep(time.Millisecond) {
+			if got := h.Snapshot(false)["m"][name]; got == [2]int64{want, want} {
+				break
+			}
+			if time.Now().After(until) {
+				t.Fatalf("upstream %s missing expected traffic %d: %+v", name, want, h.Snapshot(false))
+			}
+		}
+	}
+}

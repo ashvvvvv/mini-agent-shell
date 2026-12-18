@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `xray` | VLESS (含 REALITY / ML-KEM-768)、VMess、Trojan、SS/SS2022、WS/gRPC/XHTTP | gRPC CLI (`adu`/`rmu`)，不重启内核 | 原生 `StatsService` 或本地 SOCKS5 代理 | 加 `-egress-user-passthrough` 原版可用 | 支持 `-topology-attach`、链式 `-upstream` |
 | `singbox` | VLESS、HY2、AnyTLS、VMess、Trojan、SS、TUIC | `sing-box check` 校验后原子替换 + reload，失败回滚 | 默认经由本地 SOCKS5 代理按用户统计 | 默认开启 | 支持 `-topology`、链式 `-upstream` |
-| `hysteria` | 官方 Hysteria 2 | 本地 HTTP `/auth` 回调，不改配置不重启 | `GET /traffic` 轮询 | 原生 `POST /kick` 踢人（单用户限速请用 `singbox`） | 节点级限速 / `-upstream` |
+| `hysteria` | 官方 Hysteria 2 | 本地 HTTP `/auth` 回调，不改配置不重启 | `GET /traffic` 轮询 | 原生 `POST /kick` 踢人（单用户限速请用 `singbox`） | 节点级 `-upstream`；托管模式支持 v2.14+ 按用户链式（`acl.rules`） |
 | `mita` | 官方 Mieru (TCP/UDP) | `mita replace config` + `mita reload` | `mita get metrics` 或本地 SOCKS5 代理 | 节点限速原版可用；单用户限速需打 6 行补丁 | 节点级 `-upstream` |
 | `ssh` | 内置 SSH `direct-tcpip` 隧道 | 进程内热更新，不依赖 `sshd` | 内置按用户实时统计 | 原生支持 | 支持多节点（每入站独立 `direct`/`socks5`） |
 
@@ -142,6 +142,7 @@ mini-agent-shell \
 ```
 
 - 鉴权只认真实 UUID/密码，不认数字 UID；用户轮换凭据时只吊销旧凭据并踢掉旧会话，不影响新凭据。
+- 在 V2 托管 JSON 模式下，配合官方 Hysteria 2 **v2.14.0+** 支持免补丁按用户自由链式（`/auth` 返回 `<userID>@<outboundID>`，自动生成 `acl.rules` 按 `auth.id endsWith "@<id>"` 分流到对应本地 SOCKS5 路由用户名，按 `GET /traffic` 分落地计费，用户切链式不改配置、不重启；若宿主机版本低于 v2.14.0 将自动拒绝并回滚）。
 - 分容器部署拿不到宿主机配置文件，或用了 Hysteria v2.14+ 的 `acl.rules` 时，确认配置无误后可设 `HYSTERIA_TRUST_EXTERNAL_AUTH=1` 跳过静态配置检查。
 
 ### 4. Mieru (`-core mita`)
@@ -158,7 +159,7 @@ mini-agent-shell \
   -panel-url https://panel.example.com -panel-token YOUR_TOKEN -panel-node-id 31
 ```
 
-需要 `mita` 支持按用户限速和即时踢人时，打上 [patches/mita-egress-user-passthrough.patch](patches/mita-egress-user-passthrough.patch)（6 行改动）再加 `-egress-user-passthrough`。
+需要 `mita` 支持按用户自由链式、按用户限速和即时踢人时，仓库内置的 `Build Patched Mita` Actions 会自动拉取 `enfein/mieru` 最新稳定版并打上 [patches/mita-egress-user-passthrough.patch](patches/mita-egress-user-passthrough.patch) 发布；可直接运行 `scripts/install.sh --install-patched-mita` 下载校验并替换 `mita`，再加 `-egress-user-passthrough` 启动。
 
 ### 5. 原生 SSH 隧道 (`-core ssh`)
 

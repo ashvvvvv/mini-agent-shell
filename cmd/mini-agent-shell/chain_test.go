@@ -147,3 +147,45 @@ func TestStaticFrontRejectsUserChains(t *testing.T) {
 		}
 	}
 }
+
+func TestManagedHysteriaAllowsUserChainsAndBilling(t *testing.T) {
+	c := testOptions(t, "hysteria")
+	c.attach = false
+	c.cert, c.key = "cert.pem", "key.pem"
+	r, err := newV2(t.Context(), c)
+	must(t, err)
+	v := companionTopology()
+	n := &v.Nodes[0]
+	n.NodeType = "hysteria"
+	n.Tag = "ssh-41-in" // lifecycleEngine's fixed stats tag
+	n.OutboundRef = "main"
+	n.ExtraOutbounds = []string{"ss", "direct"}
+	n.ChainLinks = []panelapi.ChainLink{{UserID: 1, OutboundRef: "ss"}}
+	n.Hysteria = &panelapi.HysteriaConfig{Version: 2, ServerName: "example.org"}
+	var plan routingPlan
+	_, err = r.render(t.Context(), v, &plan)
+	must(t, err)
+
+	routes, routeUsers, defID := hysteriaChainRoutes(v, *n)
+	if defID != 20 || len(routes) != 2 || routes[0].OutboundID != 0 || routes[1].OutboundID != 21 || routeUsers["rt_21"] != "ss" || routeUsers["rt_0"] != "direct" {
+		t.Fatalf("unexpected hysteriaChainRoutes: routes=%+v users=%+v def=%d", routes, routeUsers, defID)
+	}
+
+	r.active = v
+	r.engine = &lifecycleEngine{hook: r.hook}
+	by, err := v.ResolveUsersByInbound()
+	must(t, err)
+	must(t, r.users.ApplyEngineByInbound(nil, by))
+	// Simulate tagged metrics written by hysteria adapter:
+	// - default outbound 20 -> ssh-41-in@20
+	// - chain outbound 21 -> ssh-41-in@21
+	// - free direct chain -> ssh-41-in (must NOT be rewritten to @20; lifecycleEngine adds +7)
+	r.hook.Storage("ssh-41-in@20", "1").UpCounter.Add(10)
+	r.hook.Storage("ssh-41-in@21", "1").DownCounter.Add(25)
+	r.hook.Storage("ssh-41-in", "1").UpCounter.Add(3)
+	must(t, r.sample(t.Context(), false))
+	p := r.box.State.Pending
+	if len(p) != 3 || p["hysteria:41@20"][1] != [2]int64{10, 0} || p["hysteria:41@21"][1] != [2]int64{0, 25} || p["hysteria:41"][1] != [2]int64{10, 0} {
+		t.Fatalf("unexpected pending billing: %+v", p)
+	}
+}

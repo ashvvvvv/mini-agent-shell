@@ -39,6 +39,8 @@ VERSION="latest"
 FROM_SOURCE=0
 SKIP_DOWNLOAD=0
 PURGE_BINARY=0
+INSTALL_PATCHED_MITA=0
+MITA_VERSION="latest"
 SERVICE_NAME=""
 
 CORE="xray"
@@ -83,6 +85,8 @@ Modes:
   --upgrade                     Upgrade binary and restart active mini-agent-shell*.service units
   --uninstall                   Stop/disable and remove systemd unit + env file
   --purge-binary                With --uninstall: also delete /usr/local/bin/mini-agent-shell
+  --install-patched-mita        Download & SHA-256 verify patched mita ($USER passthrough) from Releases
+  --mita-version <tag|latest>   Upstream version for --install-patched-mita (e.g. v3.41.0, default: latest)
 
 Download / Build Options:
   --version <tag|latest>        GitHub Release tag (default: latest)
@@ -231,6 +235,66 @@ build_from_source() {
   install -m 0755 "${tmpdir}/mini-agent-shell" "${BIN_PATH}.tmp"
   mv -f "${BIN_PATH}.tmp" "${BIN_PATH}"
   log "Built and installed binary to ${BIN_PATH}"
+}
+
+install_patched_mita() {
+  local arch="$1"
+  check_cmd sha256sum || die "sha256sum is required to verify patched mita."
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "${tmpdir:-}"' RETURN
+
+  local rel_tag="mita-patched-latest"
+  if [ -n "$MITA_VERSION" ] && [ "$MITA_VERSION" != "latest" ]; then
+    case "$MITA_VERSION" in
+      mita-patched-*) rel_tag="$MITA_VERSION" ;;
+      v*) rel_tag="mita-patched-${MITA_VERSION}" ;;
+      *) rel_tag="mita-patched-v${MITA_VERSION}" ;;
+    esac
+  fi
+
+  local asset="mita-patched-linux-${arch}"
+  local base_url="https://github.com/${REPO}/releases/download/${rel_tag}"
+  log "Downloading ${asset} (${rel_tag}) from github.com/${REPO} ..."
+  curl -fsSL "${base_url}/${asset}" -o "${tmpdir}/${asset}" || die "Failed to download ${base_url}/${asset} (run the 'Build Patched Mita' workflow first if no release exists yet)."
+  curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt" || die "Failed to download SHA256SUMS.txt for ${rel_tag}."
+
+  local expected actual
+  expected="$(awk -v f="${asset}" '$2 == f || $2 == ("*" f) { print $1; exit }' "${tmpdir}/SHA256SUMS.txt" | tr -d '\r\n ')"
+  [ -n "$expected" ] || die "SHA256SUMS.txt does not contain checksum for ${asset}"
+  actual="$(sha256sum "${tmpdir}/${asset}" | awk '{print $1}')"
+  if [ "$expected" != "$actual" ]; then
+    die "SHA256 checksum mismatch for ${asset} (expected ${expected}, got ${actual})"
+  fi
+  log "SHA256 verified: ${actual}"
+
+  local target="${CORE_BIN:-}"
+  if [ -z "$target" ]; then
+    if check_cmd mita; then
+      target="$(command -v mita)"
+    else
+      target="/usr/bin/mita"
+    fi
+  fi
+
+  local was_active=0
+  if check_cmd systemctl && systemctl is-active --quiet mita.service 2>/dev/null; then
+    was_active=1
+    log "Stopping mita.service before replacing ${target} ..."
+    systemctl stop mita.service
+  fi
+
+  install -d -m 0755 "$(dirname "$target")"
+  install -m 0755 "${tmpdir}/${asset}" "${target}.tmp"
+  mv -f "${target}.tmp" "${target}"
+  log "Installed patched mita to ${target}"
+
+  if [ "$was_active" -eq 1 ]; then
+    systemctl start mita.service
+    log "Restarted mita.service"
+  elif check_cmd systemctl && ! systemctl cat mita.service >/dev/null 2>&1; then
+    log "NOTE: mita.service is not installed yet; install the official mita .deb/.rpm once if you need its systemd unit, then re-run --install-patched-mita."
+  fi
 }
 
 systemd_quote() {
@@ -475,6 +539,8 @@ while [ $# -gt 0 ]; do
     --upgrade) MODE="upgrade"; shift ;;
     --uninstall) MODE="uninstall"; shift ;;
     --purge-binary) PURGE_BINARY=1; shift ;;
+    --install-patched-mita) INSTALL_PATCHED_MITA=1; shift ;;
+    --mita-version) need_val "$@"; MITA_VERSION="$2"; shift 2 ;;
     --from-source) FROM_SOURCE=1; shift ;;
     --skip-download) SKIP_DOWNLOAD=1; shift ;;
     --version) need_val "$@"; VERSION="$2"; shift 2 ;;
@@ -533,8 +599,14 @@ case "$MODE" in
     uninstall_service
     ;;
   install)
+    arch="$(detect_arch)"
+    if [ "$INSTALL_PATCHED_MITA" -eq 1 ]; then
+      install_patched_mita "$arch"
+      if [ -z "$PANEL_URL" ] && [ -z "$USERS_PATH" ]; then
+        exit 0
+      fi
+    fi
     if [ "$SKIP_DOWNLOAD" -eq 0 ]; then
-      arch="$(detect_arch)"
       download_binary "$arch"
     else
       [ -x "$BIN_PATH" ] || die "--skip-download set, but ${BIN_PATH} is missing or not executable"

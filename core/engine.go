@@ -14,14 +14,23 @@ import (
 	"mini-agent-shell/panelapi"
 )
 
+// EgressRoute maps a static local SOCKS5 username to a panel outbound ID for
+// cores that dispatch per-user chains via ACL rules (e.g. Hysteria v2.14+).
+type EgressRoute struct {
+	OutboundID int64
+	Username   string
+}
+
 // EgressEndpoint describes the local SOCKS5 rate-limiting proxy managed by the
 // shell so an external official binary can route outbound traffic through it.
 type EgressEndpoint struct {
-	Host            string
-	Port            int
-	Username        string
-	Password        string
-	UserPassthrough bool // If true, external core passes real session username (e.g. "$USER") for per-UUID auth/stats/rate-limit/kick
+	Host              string
+	Port              int
+	Username          string
+	Password          string
+	UserPassthrough   bool // If true, external core passes real session username (e.g. "$USER") for per-UUID auth/stats/rate-limit/kick
+	DefaultOutboundID int64
+	Routes            []EgressRoute
 }
 
 // FlowOverride carries an explicit VLESS flow value resolved from an

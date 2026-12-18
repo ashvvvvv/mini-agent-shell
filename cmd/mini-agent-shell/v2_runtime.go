@@ -396,6 +396,55 @@ func dynamicUsersFor(name string, c v2Options) bool {
 func dynamicUsers(c v2Options) bool {
 	return dynamicUsersFor(c.driver.Name(), c)
 }
+func supportsUserChains(name string, c v2Options) bool {
+	return name == "ssh" || dynamicUsersFor(name, c) || (name == "hysteria" && !c.attach)
+}
+func hysteriaChainRoutes(v panelapi.SyncResponse, n panelapi.SyncNode) ([]core.EgressRoute, map[string]string, int64) {
+	var defID int64
+	if n.OutboundRef != "direct" {
+		defID = v.Outbounds[n.OutboundRef].ID
+	}
+	seen := map[int64]bool{defID: true}
+	if n.OutboundRef == "direct" {
+		seen[0] = true
+	}
+	refs := make([]string, 0, len(n.ExtraOutbounds)+len(n.ChainLinks))
+	refs = append(refs, n.ExtraOutbounds...)
+	for _, link := range n.ChainLinks {
+		refs = append(refs, link.OutboundRef)
+	}
+	var routes []core.EgressRoute
+	routeUsers := map[string]string{}
+	for _, ref := range refs {
+		if ref == n.OutboundRef {
+			continue
+		}
+		var id int64
+		if ref != "direct" {
+			ob, ok := v.Outbounds[ref]
+			if !ok {
+				continue
+			}
+			id = ob.ID
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		user := "rt_" + strconv.FormatInt(id, 10)
+		routes = append(routes, core.EgressRoute{OutboundID: id, Username: user})
+		routeUsers[user] = ref
+	}
+	slices.SortFunc(routes, func(a, b core.EgressRoute) int { return cmp.Compare(a.OutboundID, b.OutboundID) })
+	return routes, routeUsers, defID
+}
+func hysteriaHasRouteChains(name string, c v2Options, v panelapi.SyncResponse, n panelapi.SyncNode) bool {
+	if name != "hysteria" || c.attach || len(n.ExtraOutbounds)+len(n.ChainLinks) == 0 {
+		return false
+	}
+	routes, _, _ := hysteriaChainRoutes(v, n)
+	return len(routes) > 0
+}
 func validateChains(c v2Options, v panelapi.SyncResponse) error {
 	for _, n := range v.Nodes {
 		if len(n.ChainLinks) == 0 {
@@ -405,7 +454,7 @@ func validateChains(c v2Options, v panelapi.SyncResponse) error {
 		if err != nil {
 			return err
 		}
-		if drv.Name() != "ssh" && !dynamicUsersFor(drv.Name(), c) {
+		if !supportsUserChains(drv.Name(), c) {
 			return fmt.Errorf("%s chain_links require dynamic egress user passthrough", drv.Name())
 		}
 	}
@@ -556,6 +605,15 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 					return err
 				}
 			}
+			var hyRoutes []core.EgressRoute
+			var hyRouteUsers map[string]string
+			var hyDefID int64
+			if name == "hysteria" && !c.attach && len(g.nodes) == 1 {
+				hyRoutes, hyRouteUsers, hyDefID = hysteriaChainRoutes(v, g.nodes[0])
+				if len(hyRoutes) > 0 {
+					eg.RequireAuth = true
+				}
+			}
 			slotProxy, err = egress.StartServer(eg, r.hook)
 			if err != nil {
 				return err
@@ -564,7 +622,17 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 				_ = slotProxy.Close()
 				return err
 			}
+			if len(hyRouteUsers) > 0 {
+				if err = slotProxy.SetRouteUsers(hyRouteUsers); err != nil {
+					_ = slotProxy.Close()
+					return err
+				}
+			}
 			opts.EgressProxy = slotProxy.Endpoint()
+			if len(hyRoutes) > 0 {
+				opts.EgressProxy.DefaultOutboundID = hyDefID
+				opts.EgressProxy.Routes = hyRoutes
+			}
 		} else if name == "ssh" {
 			opts.Upstreams = plan.routes
 		}
@@ -749,6 +817,8 @@ func safeFailure(err error) string {
 		return "health probe timed out"
 	case errors.Is(err, syscall.EADDRINUSE):
 		return "listener address already in use"
+	case errors.Is(err, hysteria.ErrUnsupportedChainVersion):
+		return "hysteria requires v2.14.0+ for per-user chain routing"
 	default:
 		return "configuration, startup or health probe failed"
 	}
@@ -827,7 +897,7 @@ func mergeHot(old, v panelapi.SyncResponse) (panelapi.SyncResponse, bool) {
 
 func clearUnsupportedChainLinks(c v2Options, v *panelapi.SyncResponse) {
 	for i := range v.Nodes {
-		if drv, err := resolveNodeDriver(c, v.Nodes[i]); err != nil || (drv.Name() != "ssh" && !dynamicUsersFor(drv.Name(), c)) {
+		if drv, err := resolveNodeDriver(c, v.Nodes[i]); err != nil || !supportsUserChains(drv.Name(), c) {
 			v.Nodes[i].ChainLinks = nil
 		}
 	}
@@ -1002,7 +1072,7 @@ func (r *v2Runtime) sample(ctx context.Context, final bool) error {
 		key := n.Key()
 		if tagged {
 			key += "@" + suffix
-		} else if n.OutboundRef != "direct" && !dynamicUsersFor(drvName, r.cfg) && drvName != "ssh" {
+		} else if n.OutboundRef != "direct" && !dynamicUsersFor(drvName, r.cfg) && drvName != "ssh" && !hysteriaHasRouteChains(drvName, r.cfg, r.active, n) {
 			// Static frontends report untagged cumulative counters. For dynamic
 			// sessions the absence of a suffix already means a free route.
 			key = core.TrafficTag(key, r.active.Outbounds[n.OutboundRef].ID)

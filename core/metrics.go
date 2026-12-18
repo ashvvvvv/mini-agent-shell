@@ -66,6 +66,17 @@ func (t *MetricsTracker) ResetOnRestart(current map[string][2]int64) {
 	}
 }
 func (t *MetricsTracker) Apply(current map[string][2]int64, hook *TrafficHook, defaultTag string) {
+	t.ApplyWithTag(current, hook, func(key string) (string, string) {
+		if t.tagged {
+			if prefix, raw, ok := strings.Cut(key, "|"); ok && prefix != "" && raw != "" {
+				return prefix, raw
+			}
+		}
+		return defaultTag, key
+	})
+}
+
+func (t *MetricsTracker) ApplyWithTag(current map[string][2]int64, hook *TrafficHook, resolve func(key string) (tag, user string)) {
 	if hook == nil || len(current) == 0 {
 		return
 	}
@@ -83,12 +94,7 @@ func (t *MetricsTracker) Apply(current map[string][2]int64, hook *TrafficHook, d
 		if delta[0] <= 0 && delta[1] <= 0 {
 			continue
 		}
-		tag, user := defaultTag, key
-		if t.tagged {
-			if prefix, raw, ok := strings.Cut(key, "|"); ok && prefix != "" && raw != "" {
-				tag, user = prefix, raw
-			}
-		}
+		tag, user := resolve(key)
 		st := hook.Storage(tag, user)
 		if delta[0] > 0 {
 			st.UpCounter.Add(delta[0])

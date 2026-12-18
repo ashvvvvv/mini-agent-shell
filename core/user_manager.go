@@ -251,6 +251,22 @@ func authenticate(u *panelapi.User, secret string) (string, bool) {
 	}
 	return u.Identity(), true
 }
+func authenticateRoute(u *panelapi.User, secret string) (string, int64, bool, bool) {
+	id, ok := authenticate(u, secret)
+	if !ok {
+		return "", 0, false, false
+	}
+	return id, u.OutboundID, u.ID <= -2, true
+}
+func (m *UserManager) AuthenticateRoute(secret string) (string, int64, bool, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return authenticateRoute(m.bySecret[secret], secret)
+}
+func (m *UserManager) AuthenticateRouteOnInbound(tag, secret string) (string, int64, bool, bool) {
+	return authenticateRoute(m.lookup(tag, secret), secret)
+}
+
 func (m *UserManager) AuthenticateCredential(secret string) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

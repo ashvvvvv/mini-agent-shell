@@ -76,10 +76,12 @@ type pendingKickEntry struct {
 //   - Verified mandatory `trafficStats` API (`GET /traffic`) with baseline seeding
 //   - Safe ACL-preserving SOCKS5 egress injection for managed JSON configs
 type Engine struct {
-	opts       core.AttachOptions
-	inboundTag string
-	hook       *core.TrafficHook
-	tracker    *MetricsTracker
+	opts              core.AttachOptions
+	inboundTag        string
+	routeChains       bool
+	defaultOutboundID int64
+	hook              *core.TrafficHook
+	tracker           *MetricsTracker
 
 	mu          sync.Mutex
 	statsAddr   string
@@ -98,12 +100,20 @@ func NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (*Engine, error)
 	if tag == "" {
 		tag = defaultInboundTag
 	}
+	var routeChains bool
+	var defaultOutboundID int64
+	if opts.EgressProxy != nil && len(opts.EgressProxy.Routes) > 0 {
+		routeChains = true
+		defaultOutboundID = opts.EgressProxy.DefaultOutboundID
+	}
 	return &Engine{
-		opts:        opts,
-		inboundTag:  tag,
-		hook:        hook,
-		tracker:     NewMetricsTracker(),
-		pendingKick: make(map[string]pendingKickEntry),
+		opts:              opts,
+		inboundTag:        tag,
+		routeChains:       routeChains,
+		defaultOutboundID: defaultOutboundID,
+		hook:              hook,
+		tracker:           NewMetricsTracker(),
+		pendingKick:       make(map[string]pendingKickEntry),
 	}, nil
 }
 
@@ -157,6 +167,19 @@ func (e *Engine) Start() error {
 	managedExec := e.opts.HasStartCommand()
 	canRewriteJSON := managedExec && meta.IsJSON && cfgPath != ""
 	trustExternalAuth := strings.TrimSpace(os.Getenv("HYSTERIA_TRUST_EXTERNAL_AUTH")) == "1"
+
+	if e.routeChains {
+		if !canRewriteJSON {
+			return fmt.Errorf("standalone hysteria per-user chain routing requires managed JSON config mode")
+		}
+		bin := strings.TrimSpace(e.opts.BinaryPath)
+		if bin == "" {
+			bin = "hysteria"
+		}
+		if err := checkHysteriaVersionFn(e.opts.StartContext(), bin, 2, 14); err != nil {
+			return err
+		}
+	}
 
 	// 2. Verify host config actually delegates auth to HTTP callback with a
 	//    concrete fixed callback port unless we are rewriting a managed JSON
@@ -221,7 +244,7 @@ func (e *Engine) Start() error {
 	}
 
 	// 3. Start pure-stdlib HTTP auth callback server before launching managed hysteria.
-	authSrv, err := startAuthServer(authListen, authPath, e.hook, e.inboundTag)
+	authSrv, err := startAuthServerWithChains(authListen, authPath, e.hook, e.inboundTag, e.routeChains)
 	if err != nil {
 		return err
 	}
@@ -349,7 +372,7 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	activeUsers := make(map[string]panelapi.User, len(next))
 	for _, u := range next {
 		if u.ID != 0 {
-			idStr := u.Identity()
+			idStr := userAuthID(u, e.routeChains)
 			activeIDs = append(activeIDs, idStr)
 			activeUsers[idStr] = u
 		}
@@ -377,7 +400,7 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 			if u.ID == 0 {
 				continue
 			}
-			idStr := u.Identity()
+			idStr := userAuthID(u, e.routeChains)
 			if newUser, stillActive := activeUsers[idStr]; stillActive {
 				// H-01: Credential rotation (same panel ID, changed UUID/password).
 				// Ignore display-Name-only edits because Hysteria 2 authenticates
@@ -480,7 +503,22 @@ func (e *Engine) PollStats(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	e.tracker.Apply(current, e.hook, e.inboundTag)
+	if !e.routeChains {
+		e.tracker.Apply(current, e.hook, e.inboundTag)
+		return nil
+	}
+	e.tracker.ApplyWithTag(current, e.hook, func(key string) (string, string) {
+		if key == "__relay__" {
+			return e.inboundTag, key
+		}
+		if base, suffix, ok := strings.Cut(key, "@"); ok && base != "" && suffix != "" {
+			if suffix == "0" {
+				return e.inboundTag, base
+			}
+			return e.inboundTag + "@" + suffix, base
+		}
+		return core.TrafficTag(e.inboundTag, e.defaultOutboundID), key
+	})
 	return nil
 }
 
