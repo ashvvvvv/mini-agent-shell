@@ -411,9 +411,15 @@ func hysteriaChainRoutes(v panelapi.SyncResponse, n panelapi.SyncNode) ([]core.E
 		seen[0] = true
 	}
 	refs := make([]string, 0, len(n.ExtraOutbounds)+len(n.ChainLinks)+1)
-	refs = append(refs, n.ExtraOutbounds...)
+	for _, ref := range n.ExtraOutbounds {
+		if ref != n.OutboundRef {
+			refs = append(refs, ref)
+		}
+	}
 	for _, link := range n.ChainLinks {
-		refs = append(refs, link.OutboundRef)
+		if link.OutboundRef != n.OutboundRef {
+			refs = append(refs, link.OutboundRef)
+		}
 	}
 	if n.OutboundRef != "direct" && (len(refs) > 0 || v.Outbounds["direct"].ID > 0) {
 		refs = append(refs, "direct")
@@ -807,6 +813,18 @@ func (r *v2Runtime) boot(ctx context.Context) error {
 			// A static single-inbound fallback must still accept revocations.
 			if validateChains(r.cfg, next) != nil {
 				clearUnsupportedChainLinks(r.cfg, &next)
+			}
+			// Keep a non-chain Hysteria LastGood fallback free of candidate ChainLinks
+			// (e.g. a link matching the fallback's own default OutboundRef).
+			for i := range next.Nodes {
+				if len(next.Nodes[i].ChainLinks) == 0 {
+					continue
+				}
+				if drv, err := resolveNodeDriver(r.cfg, next.Nodes[i]); err == nil && drv.Name() == "hysteria" {
+					if routes, _, _ := hysteriaChainRoutes(next, next.Nodes[i]); len(routes) == 0 {
+						next.Nodes[i].ChainLinks = nil
+					}
+				}
 			}
 			if err = r.slots.SaveHot(next); err != nil {
 				return err

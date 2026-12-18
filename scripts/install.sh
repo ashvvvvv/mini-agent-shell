@@ -135,10 +135,13 @@ die() { echo "[mini-agent-shell] ERROR: $*" >&2; exit 1; }
 
 CLEANUP_DIRS=()
 cleanup_tmpdirs() {
-  local d
-  for d in "${CLEANUP_DIRS[@]:-}"; do
-    [ -n "$d" ] && rm -rf "$d"
-  done
+  local rc=$? d
+  if [ "${#CLEANUP_DIRS[@]}" -gt 0 ]; then
+    for d in "${CLEANUP_DIRS[@]}"; do
+      if [ -n "$d" ]; then rm -rf "$d"; fi
+    done
+  fi
+  return "$rc"
 }
 trap cleanup_tmpdirs EXIT
 

@@ -374,11 +374,12 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	activeIDs := make([]string, 0, len(next))
 	activeUsers := make(map[string]panelapi.User, len(next))
 	for _, u := range next {
-		if u.ID != 0 {
-			idStr := userAuthID(u, e.routeChains)
-			activeIDs = append(activeIDs, idStr)
-			activeUsers[idStr] = u
+		if u.ID == 0 || (!e.routeChains && u.ID <= -2) {
+			continue
 		}
+		idStr := userAuthID(u, e.routeChains)
+		activeIDs = append(activeIDs, idStr)
+		activeUsers[idStr] = u
 	}
 
 	seenDeleted := make(map[string]struct{})
@@ -400,7 +401,7 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	if len(old) > 0 {
 		removed, _ := core.UserChanges(old, next)
 		for _, u := range removed {
-			if u.ID == 0 {
+			if u.ID == 0 || (!e.routeChains && u.ID <= -2) {
 				continue
 			}
 			idStr := userAuthID(u, e.routeChains)

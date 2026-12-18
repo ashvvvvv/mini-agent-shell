@@ -248,4 +248,12 @@ func TestHysteriaHotChainRejectsUnwiredAndPreservesBilling(t *testing.T) {
 	if len(r.active.Nodes[0].ChainLinks) != 0 || r.users.IsActive("revoke") || !r.users.IsActive("sample") {
 		t.Fatalf("fallback failed to strip unwired link or revoke user: %+v", r.active.Nodes[0])
 	}
+
+	// A ChainLink matching the node's own default OutboundRef must NOT trigger routeChains or auto-wire "direct".
+	sameDef := base
+	sameDef.Nodes = slices.Clone(base.Nodes)
+	sameDef.Nodes[0].ChainLinks = []panelapi.ChainLink{{UserID: 1, OutboundRef: "main"}}
+	if routes, _, _ := hysteriaChainRoutes(sameDef, sameDef.Nodes[0]); len(routes) != 0 {
+		t.Fatalf("same-default ChainLink unexpectedly enabled routeChains: %+v", routes)
+	}
 }
