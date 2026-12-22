@@ -121,7 +121,7 @@ func TestCompanionProcesses(t *testing.T) {
 			t.Fatal(child.name)
 		}
 		if child.name == "singbox" {
-			if !slices.Equal(child.cmd.Args[1:], []string{"run", "-c", path}) || os.Getenv("GOMEMLIMIT") == "" && !slices.Contains(child.cmd.Env, "GOMEMLIMIT=48MiB") {
+			if !slices.Equal(child.cmd.Args[1:], []string{"run", "-c", path}) || os.Getenv("GOMEMLIMIT") == "" && !slices.Contains(child.cmd.Env, "GOMEMLIMIT=192MiB") {
 				t.Fatal(child.cmd.Args)
 			}
 		} else if !slices.Contains(child.cmd.Env, "MIERU_CONFIG_JSON_FILE="+path) {

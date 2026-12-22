@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,14 +18,16 @@ const (
 // RateLimiter is a small token-bucket limiter shared by all connections for a
 // node or a user. It is intentionally byte-oriented and dependency-free.
 type RateLimiter struct {
-	mu       sync.Mutex
-	rate     int64
-	burst    int64
-	tokens   float64
-	last     time.Time
-	disabled bool
-	closed   bool
-	closers  map[io.Closer]struct{}
+	mu           sync.Mutex
+	rate         int64
+	burst        int64
+	tokens       float64
+	last         time.Time
+	disabled     bool
+	closed       bool
+	active       atomic.Bool
+	closedAtomic atomic.Bool
+	closers      map[io.Closer]struct{}
 }
 
 func NewRateLimiter(bytesPerSecond int64) *RateLimiter {
@@ -44,10 +47,13 @@ func (l *RateLimiter) SetRate(bytesPerSecond int64) {
 	if bytesPerSecond <= 0 {
 		l.disabled = true
 		l.tokens = 0
+		l.active.Store(false)
 		return
 	}
 	l.closed = false
 	l.disabled = false
+	l.closedAtomic.Store(false)
+	l.active.Store(true)
 	if l.tokens < 0 || l.tokens > float64(l.burst) {
 		l.tokens = 0
 	}
@@ -61,6 +67,8 @@ func (l *RateLimiter) Close() {
 	l.mu.Lock()
 	l.closed = true
 	l.disabled = true
+	l.closedAtomic.Store(true)
+	l.active.Store(false)
 	l.rate = 0
 	l.burst = 0
 	l.tokens = 0
@@ -102,19 +110,14 @@ func (l *RateLimiter) Active() bool {
 	if l == nil {
 		return false
 	}
-	l.mu.Lock()
-	active := !l.closed && !l.disabled && l.rate > 0
-	l.mu.Unlock()
-	return active
+	return l.active.Load()
 }
 
 func (l *RateLimiter) Closed() bool {
 	if l == nil {
 		return true
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.closed
+	return l.closedAtomic.Load()
 }
 
 func (l *RateLimiter) Rate() int64 {

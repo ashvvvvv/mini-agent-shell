@@ -44,8 +44,8 @@ const (
 	socks5RepCmdNotSupported  = 0x07
 	socks5RepAtypNotSupported = 0x08
 
-	tcpBufSize               = 16 * 1024
-	spliceChunkBytes         = 64 * 1024
+	tcpBufSize               = 32 * 1024
+	spliceChunkBytes         = 256 * 1024
 	udpBufSize               = 65536
 	maxUDPHeaderLen          = 262
 	udpIdleTimeout           = 2 * time.Minute
@@ -622,7 +622,7 @@ func (s *Server) handleConnect(clientConn net.Conn, ident authIdentity, dstHost 
 
 // copyTCPDirection copies from src to dst using Linux splice(2) zero-copy
 // whenever no rate limiter is active on this direction, and seamlessly switches
-// to pooled 16KB buffered rate-limited copy if a rate limit becomes active
+// to pooled 32KB buffered rate-limited copy if a rate limit becomes active
 // mid-connection (without dropping the live TCP session).
 func copyTCPDirection(dst, src net.Conn, byteCounter *atomic.Int64, nodeLim, userLim *counter.RateLimiter) {
 	dstTCP, dstOK := dst.(*net.TCPConn)

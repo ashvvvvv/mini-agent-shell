@@ -203,7 +203,7 @@ func (c *companion) start(ctx context.Context, dir string) error {
 		}
 		c.cmd = exec.Command(bin, "run", "-c", path)
 		if os.Getenv("GOMEMLIMIT") == "" {
-			c.cmd.Env = append(os.Environ(), "GOMEMLIMIT=48MiB")
+			c.cmd.Env = append(os.Environ(), "GOMEMLIMIT=192MiB")
 		}
 	} else {
 		c.cmd = exec.Command(cmp.Or(os.Getenv("MINI_AGENT_MIERU_BIN"), "mieru"), "run")
