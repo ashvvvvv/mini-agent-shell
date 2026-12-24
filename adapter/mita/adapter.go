@@ -185,9 +185,12 @@ func (e *Engine) Start() error {
 
 	// 3. Inject optional local SOCKS5 egress rate-limiting proxy.
 	if e.opts.EgressProxy != nil {
-		if injectEgressProxy(baseCfg, e.opts.EgressProxy) && e.proxyRunning {
-			// Official mita's `mita reload` updates users/listeners but not egress;
-			// schedule a one-time stop+start on the first config sync.
+		if injectEgressProxy(baseCfg, e.opts.EgressProxy) {
+			// Official mita's `mita reload` updates users/listeners but not egress,
+			// and `mita start` can no-op or fail if mita auto-started from the stale
+			// on-disk mita.conf.pb after `Start()` transiently observed IDLE/STOPPED.
+			// Schedule a one-time stop+start on the first config sync unconditionally
+			// whenever egress changed so mita never stays bound to an old egress port.
 			e.needEgressRestart = true
 		}
 	}
@@ -282,11 +285,18 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	}
 
 	if e.needEgressRestart {
-		if err := e.PollStats(ctx); err != nil {
-			return fmt.Errorf("sample before mita stop: %w", err)
+		if e.proxyRunning {
+			if err := e.PollStats(ctx); err != nil {
+				return fmt.Errorf("sample before mita stop: %w", err)
+			}
 		}
 		if _, _, err := e.runner.Run(ctx, e.bin, "stop"); err != nil {
-			return fmt.Errorf("stop mita: %w", err)
+			// If mita was genuinely idle/stopped (never auto-started), tolerate a
+			// non-zero `mita stop` exit and proceed to `mita start`.
+			statusOut, statusErr := e.checkStatus(ctx)
+			if statusErr != nil || isMitaProxyRunning(statusOut) {
+				return fmt.Errorf("stop mita: %w", err)
+			}
 		}
 		if _, _, err := e.runner.Run(ctx, e.bin, "start"); err != nil {
 			return fmt.Errorf("restart mita proxy for egress change: %w", err)

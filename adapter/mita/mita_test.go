@@ -16,6 +16,7 @@ import (
 type fakeMitaRunner struct {
 	statusOutput   string
 	statusErrOnce  bool
+	stopErr        error
 	liveConfigJSON string
 	metricsOutput  string
 	calls          [][]string
@@ -52,7 +53,12 @@ func (f *fakeMitaRunner) Run(_ context.Context, bin string, args ...string) ([]b
 		}
 		f.lastReplaced = m
 		return []byte("ok"), nil, nil
-	case cmd == "reload" || cmd == "start" || cmd == "stop":
+	case cmd == "stop":
+		if f.stopErr != nil {
+			return nil, nil, f.stopErr
+		}
+		return []byte("ok"), nil, nil
+	case cmd == "reload" || cmd == "start":
 		return []byte("ok"), nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unexpected command: %s", cmd)
@@ -386,5 +392,133 @@ func TestMitaStopOnCloseOnlyInManagedMode(t *testing.T) {
 	}
 	if !sawWake || !sawStop || !sawSvcStop {
 		t.Fatalf("expected managed lifecycle to wake and stop mita.service cleanly, got %v", managedRunner.calls)
+	}
+}
+
+func TestMitaEgressInjectionRestartsEvenWhenStartSawIdle(t *testing.T) {
+	// Reproduces the startup race: Start() observes IDLE before mita auto-starts
+	// from stale on-disk mita.conf.pb (old egress port). First sync MUST still
+	// run stop+start instead of start/reload fallback.
+	cfgPath := filepath.Join(t.TempDir(), "config.generated.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"portBindings":[{"portRange":"50301-50308","protocol":"TCP"}],"users":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeMitaRunner{
+		statusOutput:  `mita server status is "IDLE"`,
+		metricsOutput: `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+		EgressProxy: &core.EgressEndpoint{
+			Host:            "127.0.0.1",
+			Port:            22095,
+			Username:        "sh_static",
+			Password:        "sh_secret",
+			UserPassthrough: true,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate mita auto-starting in the background with stale egress port.
+	runner.statusOutput = `mita server status is "RUNNING"`
+
+	u1 := panelapi.User{ID: 1, UUID: "uuid-1"}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("ApplyEngine first sync: %v", err)
+	}
+	n := len(runner.calls)
+	if n < 2 || strings.Join(runner.calls[n-2], " ") != "stop" || strings.Join(runner.calls[n-1], " ") != "start" {
+		t.Fatalf("expected stop+start even when Start() saw IDLE, got %v", runner.calls)
+	}
+
+	// Subsequent user change must use zero-downtime reload.
+	u2 := panelapi.User{ID: 2, UUID: "uuid-2"}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("ApplyEngine second sync: %v", err)
+	}
+	if got := strings.Join(runner.calls[len(runner.calls)-1], " "); got != "reload" {
+		t.Fatalf("expected reload on subsequent user sync, got %q", got)
+	}
+}
+
+func TestMitaEgressInjectionToleratesStopErrorWhenTrulyStopped(t *testing.T) {
+	runner := &fakeMitaRunner{
+		statusOutput:   `mita server status is "IDLE"`,
+		stopErr:        fmt.Errorf("mita server proxy is not running"),
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		metricsOutput:  `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		EgressProxy: &core.EgressEndpoint{
+			Host:            "127.0.0.1",
+			Port:            22095,
+			Username:        "sh_u",
+			Password:        "sh_p",
+			UserPassthrough: true,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("expected stop error to be tolerated when status is IDLE, got %v", err)
+	}
+	n := len(runner.calls)
+	if n < 3 || strings.Join(runner.calls[n-3], " ") != "stop" || strings.Join(runner.calls[n-2], " ") != "status" || strings.Join(runner.calls[n-1], " ") != "start" {
+		t.Fatalf("expected stop -> status -> start when truly idle, got %v", runner.calls)
+	}
+}
+
+func TestMitaEgressInjectionFailsAndRetriesIfStopErrorsWhileRunning(t *testing.T) {
+	runner := &fakeMitaRunner{
+		statusOutput:   `mita server status is "RUNNING"`,
+		stopErr:        fmt.Errorf("temporary uds error"),
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		metricsOutput:  `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		EgressProxy: &core.EgressEndpoint{
+			Host:            "127.0.0.1",
+			Port:            22095,
+			Username:        "sh_u",
+			Password:        "sh_p",
+			UserPassthrough: true,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	u1 := panelapi.User{ID: 1, UUID: "uuid-1"}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err == nil {
+		t.Fatal("expected error when stop fails while mita is still RUNNING")
+	}
+
+	// Clearing the transient error must retry stop+start on the next sync.
+	runner.stopErr = nil
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("retry ApplyEngine: %v", err)
+	}
+	n := len(runner.calls)
+	if n < 2 || strings.Join(runner.calls[n-2], " ") != "stop" || strings.Join(runner.calls[n-1], " ") != "start" {
+		t.Fatalf("expected retry to run stop+start, got %v", runner.calls)
 	}
 }
