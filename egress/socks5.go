@@ -87,23 +87,22 @@ type Options struct {
 //   - Dynamic per-UUID auth, accounting, bidirectional rate limiting & instant kick
 //   - Direct or chained SOCKS5 upstream forwarding (TCP + UDP)
 type Server struct {
-	opts             Options
-	hook             *core.TrafficHook
-	upstreamMu       sync.RWMutex
-	defaultUpstream  upstreamDialer
-	upstreams        map[string]upstreamDialer
-	defaults         map[string]string
-	routeUsers       map[string]string
-	ln               net.Listener
-	loopbackListener bool
-	host             string
-	port             int
-	username         string
-	password         string
-	inboundTag       atomic.Value // stores string; allows updating discovered tag after engine.Start()
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
+	opts            Options
+	hook            *core.TrafficHook
+	upstreamMu      sync.RWMutex
+	defaultUpstream upstreamDialer
+	upstreams       map[string]upstreamDialer
+	defaults        map[string]string
+	routeUsers      map[string]string
+	ln              net.Listener
+	host            string
+	port            int
+	username        string
+	password        string
+	inboundTag      atomic.Value // stores string; allows updating discovered tag after engine.Start()
+	ctx             context.Context
+	cancel          context.CancelFunc
+	wg              sync.WaitGroup
 }
 
 func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
@@ -147,17 +146,16 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:             opts,
-		hook:             hook,
-		defaultUpstream:  up,
-		ln:               ln,
-		loopbackListener: isLoopbackAddr(ln.Addr()),
-		host:             host,
-		port:             ta.Port,
-		username:         user,
-		password:         pass,
-		ctx:              ctx,
-		cancel:           cancel,
+		opts:            opts,
+		hook:            hook,
+		defaultUpstream: up,
+		ln:              ln,
+		host:            host,
+		port:            ta.Port,
+		username:        user,
+		password:        pass,
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	s.inboundTag.Store(opts.InboundTag)
 	s.wg.Add(1)
@@ -274,9 +272,11 @@ func (s *Server) acceptLoop() {
 		if err != nil {
 			return
 		}
-		if !s.loopbackListener || runtime.GOOS != "linux" {
-			tuneLoopbackConn(conn)
-		}
+		// Always tune accepted loopback connections post-accept: ListenConfig.Control
+		// locks SO_SNDBUF/SO_RCVBUF and rcv_wscale pre-SYN-ACK, while Linux kernels
+		// before ~6.15 (including 6.8/6.11/6.12) do not inherit TCP_NOTSENT_LOWAT
+		// across accept(2). This is a no-op for non-loopback WAN/LAN connections.
+		tuneLoopbackConn(conn)
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()

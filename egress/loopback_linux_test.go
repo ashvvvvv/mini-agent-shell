@@ -96,7 +96,7 @@ func expectedLinuxSockBuf(t *testing.T, sysctlPath string, requested, minGuard i
 	return want, want >= minGuard
 }
 
-func assertTunedTCPSockopts(t *testing.T, name string, tc *net.TCPConn) {
+func assertTunedTCPBufs(t *testing.T, name string, tc *net.TCPConn) int {
 	t.Helper()
 	const (
 		minSndGuard = 8192 // conservative upper bound on Linux SOCK_MIN_SNDBUF (~4608)
@@ -120,6 +120,12 @@ func assertTunedTCPSockopts(t *testing.T, name string, tc *net.TCPConn) {
 	} else if rcv < wantRcv || rcv > minRcvGuard {
 		t.Errorf("%s SO_RCVBUF = %d, want in [%d, %d]", name, rcv, wantRcv, minRcvGuard)
 	}
+	return notsent
+}
+
+func assertTunedTCPSockopts(t *testing.T, name string, tc *net.TCPConn) {
+	t.Helper()
+	notsent := assertTunedTCPBufs(t, name, tc)
 	if notsent != loopbackTCPNotsentLowat {
 		t.Errorf("%s TCP_NOTSENT_LOWAT = %d, want %d", name, notsent, loopbackTCPNotsentLowat)
 	}
@@ -195,7 +201,20 @@ func TestLoopbackSockoptsAppliedOnListenerAndDialer(t *testing.T) {
 	srv := res.conn
 	defer srv.Close()
 
-	assertTunedTCPSockopts(t, "accepted", srv)
+	// 1a. Verify ListenConfig.Control locks SO_SNDBUF/SO_RCVBUF pre-SYN-ACK and
+	// Linux inherits them onto the accepted socket. Do not assume accept(2)
+	// inherits TCP_NOTSENT_LOWAT here: Linux kernels before ~6.15 (including
+	// 6.8/6.11/6.12) reset child tp->notsent_lowat to UINT_MAX (-1).
+	assertTunedTCPBufs(t, "accepted-pre-tune", srv)
+
+	// 1b. Mirror Server.acceptLoop: post-accept tuneLoopbackConn ensures
+	// TCP_NOTSENT_LOWAT is applied across all Linux kernel versions while
+	// preserving the exact SO_SNDBUF/SO_RCVBUF caps.
+	tuneLoopbackConn(srv)
+	assertTunedTCPSockopts(t, "accepted-post-tune", srv)
+
+	// 2. Verify dialer Control applies SO_SNDBUF, SO_RCVBUF, and TCP_NOTSENT_LOWAT
+	// directly before connect(2).
 	assertTunedTCPSockopts(t, "dialed", cli.(*net.TCPConn))
 
 	// 3. Negative control: untuned loopback sockets do not have TCP_NOTSENT_LOWAT set.

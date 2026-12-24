@@ -73,6 +73,8 @@ func isLoopbackConn(conn net.Conn) bool {
 // loopbackTCPControl bounds TCP send/receive buffers before listen(2)/connect(2)
 // ONLY when the resolved address is loopback. Remote WAN/LAN sockets are left
 // untouched so Linux TCP buffer autotuning remains intact for high-RTT links.
+// Note: Server.acceptLoop still calls tuneLoopbackConn post-accept because
+// Linux kernels before ~6.15 do not inherit TCP_NOTSENT_LOWAT across accept(2).
 func loopbackTCPControl(network, address string, c syscall.RawConn) error {
 	if !strings.HasPrefix(network, "tcp") || !isLoopbackHostPort(address) {
 		return nil
