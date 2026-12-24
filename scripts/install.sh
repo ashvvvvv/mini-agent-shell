@@ -503,15 +503,57 @@ EOF
   log "  Stats:  curl --unix-socket /run/${SERVICE_NAME}/stats.sock http://localhost/stats"
 }
 
+upgrade_unit_memory_defaults() {
+  local unit_file="$1"
+  [ -f "$unit_file" ] || return 1
+
+  local old_mem="64M" new_mem="128M"
+  if grep -Eq '(-panel-v2|-exec-start)' "$unit_file"; then
+    old_mem="256M"
+    new_mem="512M"
+  fi
+
+  local tmp="${unit_file}.tmp"
+  awk -v old_mem="$old_mem" -v new_mem="$new_mem" '
+    $0 == ("MemoryMax=" old_mem) {
+      print "MemoryMax=" new_mem
+      next
+    }
+    /^ExecStart=/ {
+      line = $0 " "
+      gsub(/ -mem-limit-mb 32 /, " -mem-limit-mb 64 ", line)
+      $0 = substr(line, 1, length(line) - 1)
+    }
+    { print }
+  ' "$unit_file" > "$tmp"
+
+  if cmp -s "$unit_file" "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$unit_file"
+  return 0
+}
+
 upgrade_services() {
   local arch
   arch="$(detect_arch)"
   download_binary "$arch"
 
   if check_cmd systemctl; then
-    local units
+    local units unit_changed=0 u
     units="$(systemctl list-units --type=service --state=running --no-legend 'mini-agent-shell*.service' | awk '{print $1}' || true)"
     if [ -n "$units" ]; then
+      for u in $units; do
+        if upgrade_unit_memory_defaults "/etc/systemd/system/${u}"; then
+          log "Upgraded legacy memory defaults in /etc/systemd/system/${u}"
+          unit_changed=1
+        fi
+      done
+      if [ "$unit_changed" -eq 1 ]; then
+        systemctl daemon-reload
+      fi
       for u in $units; do
         log "Restarting running service ${u} ..."
         systemctl restart "$u"
