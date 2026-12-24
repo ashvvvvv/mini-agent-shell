@@ -138,7 +138,8 @@ func TestV2SingleAgentMultiCoreGroupingAndMitaShutdown(t *testing.T) {
 		UsersRev:       "u_1",
 		Agent:          panelapi.SyncAgent{AgentUID: "test"},
 		Outbounds: map[string]panelapi.OutboundSpec{
-			"ss-23": {ID: 20, Type: "shadowsocks", Server: "198.51.100.23", ServerPort: 38444, Method: "chacha20-ietf-poly1305", Password: "secret"},
+			"ss-23":   {ID: 20, Type: "shadowsocks", Server: "198.51.100.23", ServerPort: 38444, Method: "chacha20-ietf-poly1305", Password: "secret"},
+			"ss-2022": {ID: 21, Type: "shadowsocks", Server: "198.51.100.24", ServerPort: 38445, Method: "2022-blake3-aes-128-gcm", Password: "AAAAAAAAAAAAAAAAAAAAAA=="},
 		},
 		Users: []panelapi.User{{ID: 1, UUID: "550e8400-e29b-41d4-a716-446655440000"}},
 		Nodes: []panelapi.SyncNode{
@@ -148,7 +149,7 @@ func TestV2SingleAgentMultiCoreGroupingAndMitaShutdown(t *testing.T) {
 				Listen:         "0.0.0.0",
 				ServerPort:     443,
 				OutboundRef:    "direct",
-				ExtraOutbounds: []string{"ss-23"},
+				ExtraOutbounds: []string{"ss-23", "ss-2022"},
 				ChainLinks:     []panelapi.ChainLink{{UserID: 1, OutboundRef: "ss-23"}},
 				UserIDs:        []int{1},
 				CoreOverride:   map[string]any{"streamSettings": map[string]any{"network": "xhttp"}},
@@ -183,6 +184,9 @@ func TestV2SingleAgentMultiCoreGroupingAndMitaShutdown(t *testing.T) {
 	}
 	if len(plan.children) != 1 || plan.children[0].name != "singbox" {
 		t.Fatalf("expected 1 shared singbox outbound companion across all 3 frontend cores, got %#v", plan.children)
+	}
+	if plan.routes["ss-23"] != "ss://chacha20-ietf-poly1305:secret@198.51.100.23:38444" {
+		t.Fatalf("expected classic SS AEAD route to stay native without companion, got %q", plan.routes["ss-23"])
 	}
 	// Verify Xray CoreOverride passed through V2 SyncNode -> renderGroups!
 	if !strings.Contains(string(groups[2].data), `"xhttp"`) {

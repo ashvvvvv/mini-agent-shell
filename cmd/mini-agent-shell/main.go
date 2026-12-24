@@ -52,6 +52,8 @@ func redactUpstreamURL(raw string) string {
 	if u.User != nil {
 		if _, hasPass := u.User.Password(); hasPass {
 			u.User = url.UserPassword(u.User.Username(), "***")
+		} else if u.User.Username() != "" {
+			u.User = url.User("***")
 		}
 	}
 	return u.String()
@@ -417,7 +419,7 @@ func main() {
 	config := flag.String("config", "", "optional base config file; empty adopts the running core's live config in attach mode (singbox defaults to /etc/sing-box/config.json)")
 	inboundTag := flag.String("inbound-tag", "", "optional inbound tag filter/override for traffic stats attribution")
 	egressListen := flag.String("egress-listen", "", "local SOCKS5 egress control proxy listen addr (auto-enabled on 127.0.0.1:0 when -node-rate-mbps, -upstream, or -egress-user-passthrough is set)")
-	upstream := flag.String("upstream", "", "egress upstream: empty/direct or socks5://[user:pass@]host:port for chained multi-hop egress")
+	upstream := flag.String("upstream", "", "egress upstream: empty/direct, socks5://[user:pass@]host:port, or ss://method:password@host:port for chained multi-hop egress")
 	egressUserPassthrough := flag.Bool("egress-user-passthrough", false, "enable per-UUID auth, accounting, live rate limiting & instant kick in local SOCKS5 egress proxy (native zero-patch on xray & singbox; injects $USER for patched mita)")
 	api := flag.String("api", "unix:/tmp/mini-agent-shell.sock", "local read-only stats API listen addr; empty disables; supports unix:/path.sock")
 	stateFile := flag.String("state-file", "", "traffic state path (optional in V1, defaults to outbox.json in -state-dir in V2)")
@@ -442,7 +444,7 @@ func main() {
 	debugRuntimeEvery := flag.Duration("debug-runtime-every", time.Second, "runtime diagnostics sampling interval")
 	scavengeEvery := flag.Duration("scavenge-every", 0, "periodically return free heap pages to the OS; 0 disables")
 	procs := flag.Int("procs", 1, "Go GOMAXPROCS thread limit (0 keeps Go default NumCPU; overridden by GOMAXPROCS env)")
-	memLimitMB := flag.Int("mem-limit-mb", 32, "Go runtime soft memory limit (GOMEMLIMIT) in MiB; 0 disables")
+	memLimitMB := flag.Int("mem-limit-mb", 64, "Go runtime soft memory limit (GOMEMLIMIT) in MiB; 0 disables")
 	gcPercent := flag.Int("gc-percent", 50, "Go GC target percentage (GOGC); 0 keeps Go default")
 	var v2 v2Options
 	flag.BoolVar(&v2.enabled, "panel-v2", false, "use the V2 agent control plane")

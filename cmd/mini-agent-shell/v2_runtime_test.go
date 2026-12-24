@@ -483,9 +483,17 @@ func TestV2XraySeparateOutboundAccounting(t *testing.T) {
 		if len(config.Inbounds) != 1 || config.Inbounds[0].Protocol != "vless" || len(config.Routing.Rules) != 0 || strings.Contains(string(b), "198.51.100.10") {
 			t.Fatal("outbound leaked into front core", string(b))
 		}
-		if !useProxy(r.cfg, v) || !dynamicUsers(r.cfg) || len(plan.children) != 1 || plan.defaults["vless-41-in"] != "hop" || !strings.HasPrefix(plan.routes["hop"], "socks5://hop:") {
-			t.Fatal("missing companion route", attach)
+		if !useProxy(r.cfg, v) || !dynamicUsers(r.cfg) || len(plan.children) != 0 || plan.defaults["vless-41-in"] != "hop" || plan.routes["hop"] != "ss://aes-128-gcm:sample@198.51.100.10:8388" {
+			t.Fatal("missing native ss route", attach, plan.routes)
 		}
+	}
+	// SS-2022 falls back to the sing-box companion while still staying out of the front core.
+	v.Outbounds["hop"] = panelapi.OutboundSpec{Type: "shadowsocks", Method: "2022-blake3-aes-128-gcm", Server: "198.51.100.10", ServerPort: 8388, Password: "AAAAAAAAAAAAAAAAAAAAAA=="}
+	var plan2022 routingPlan
+	b2022, err := r.render(t.Context(), v, &plan2022)
+	must(t, err)
+	if strings.Contains(string(b2022), "198.51.100.10") || len(plan2022.children) != 1 || !strings.HasPrefix(plan2022.routes["hop"], "socks5://hop:") {
+		t.Fatal("missing companion route for ss-2022", plan2022.routes)
 	}
 }
 

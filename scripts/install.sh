@@ -71,7 +71,7 @@ NODE_RATE_MBPS=""
 UPSTREAM=""
 STATE_FILE=""
 PROCS="1"
-MEM_LIMIT_MB="32"
+MEM_LIMIT_MB="64"
 CGROUP_MEM_MAX=""
 GC_PERCENT="50"
 EXTRA_ARGS=""
@@ -120,10 +120,11 @@ Service & Sidecar Options:
   --egress-user-passthrough     Enable per-UUID SOCKS5 egress hub (stats, rate-limit, instant kick)
   --egress-listen <addr>        Optional fixed local SOCKS5 listen addr
   --node-rate-mbps <mbps>       Optional node-wide bidirectional rate limit (Mbps)
-  --upstream <url>              Optional chained upstream (direct or socks5://user:pass@host:port)
+  --upstream <url>              Optional chained upstream (direct, socks5://..., or ss://...)
   --state-file <path>           Optional crash-recoverable pending traffic checkpoint path
   --procs <n>                   GOMAXPROCS (default: 1)
-  --mem-limit-mb <mb>           GOMEMLIMIT MiB (default: 32)
+  --mem-limit-mb <mb>           GOMEMLIMIT MiB (default: 64)
+  --cgroup-mem-max <size>       Optional systemd MemoryMax override (default: 512M in V2, 128M otherwise)
   --gc-percent <n>              GOGC (default: 50)
   --extra-args "<flags>"        Extra raw flags appended to ExecStart
   -h, --help                    Show this help message
@@ -428,9 +429,9 @@ install_service() {
   local cgroup_mem_max="${CGROUP_MEM_MAX}"
   if [ -z "$cgroup_mem_max" ]; then
     if [ "$PANEL_V2" -eq 1 ] || [ -n "$EXEC_START" ]; then
-      cgroup_mem_max="256M"
+      cgroup_mem_max="512M"
     else
-      cgroup_mem_max="64M"
+      cgroup_mem_max="128M"
     fi
   fi
   local unit_file="/etc/systemd/system/${SERVICE_NAME}.service"

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -110,6 +111,7 @@ var stopManagedMitaFn = func(ctx context.Context, bin string) {
 
 type v2Runtime struct {
 	cfg                  v2Options
+	runCtx               context.Context
 	client               *panelapi.ControlPlaneClient
 	slots                *panelapi.TopologySlotStore
 	box                  *panelapi.Outbox
@@ -118,6 +120,13 @@ type v2Runtime struct {
 	proxy                *egress.Server
 	engines              []engineSlot
 	companions           []*companion
+	companionDied        chan string
+	stopCompanionMon     chan struct{}
+	prefetchMu           sync.Mutex
+	prefetchRunning      bool
+	prefetchCancel       context.CancelFunc
+	prefetchNextTry      time.Time
+	prefetchReady        chan struct{}
 	users                *core.UserManager
 	hook                 *core.TrafficHook
 	reseed               bool
@@ -216,7 +225,17 @@ func newV2(ctx context.Context, c v2Options) (*v2Runtime, error) {
 		}
 	}
 	box.Retention = c.retention
-	r := &v2Runtime{cfg: c, client: cli, slots: panelapi.NewTopologySlotStore(c.dir), box: box, syncEvery: c.every, pushEvery: c.every}
+	r := &v2Runtime{
+		cfg:           c,
+		runCtx:        ctx,
+		client:        cli,
+		slots:         panelapi.NewTopologySlotStore(c.dir),
+		box:           box,
+		companionDied: make(chan string, 4),
+		prefetchReady: make(chan struct{}, 1),
+		syncEvery:     c.every,
+		pushEvery:     c.every,
+	}
 	if err = os.MkdirAll(c.dir, 0700); err != nil {
 		return nil, err
 	}
@@ -736,7 +755,120 @@ func (r *v2Runtime) start(ctx context.Context, v panelapi.SyncResponse) (err err
 	}
 	r.active = v
 	r.intervals(v)
+	r.startCompanionMonitor()
 	return nil
+}
+
+func (r *v2Runtime) startCompanionMonitor() {
+	r.stopCompanionMonitor()
+	if len(r.companions) == 0 {
+		return
+	}
+	stop := make(chan struct{})
+	r.stopCompanionMon = stop
+	for _, child := range r.companions {
+		if child == nil || child.exited == nil {
+			continue
+		}
+		go func(ch *companion, stopCh <-chan struct{}) {
+			select {
+			case <-stopCh:
+				return
+			case <-ch.exited:
+				if ch.stopping.Load() {
+					return
+				}
+				select {
+				case r.companionDied <- ch.name:
+				default:
+				}
+			}
+		}(child, stop)
+	}
+}
+
+func (r *v2Runtime) stopCompanionMonitor() {
+	if r.stopCompanionMon != nil {
+		close(r.stopCompanionMon)
+		r.stopCompanionMon = nil
+	}
+}
+
+func (r *v2Runtime) cancelPrefetch() {
+	r.prefetchMu.Lock()
+	cancel := r.prefetchCancel
+	r.prefetchCancel = nil
+	r.prefetchRunning = false
+	r.prefetchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *v2Runtime) ensureSingboxReadySync(ctx context.Context, v panelapi.SyncResponse) error {
+	if !needsSingboxCompanion(v) {
+		return nil
+	}
+	if _, needDownload := resolveSingboxBinary(r.cfg.dir); !needDownload {
+		return nil
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, singboxDownloadTimeout)
+	defer cancel()
+	log.Printf("downloading pinned sing-box %s companion into %s", pinnedSingboxVersion, filepath.Join(r.cfg.dir, "bin"))
+	_, err := ensureSingboxBinary(dlCtx, r.cfg.dir)
+	return err
+}
+
+// ensureSingboxForTopologyAsync checks whether the sing-box companion binary is
+// ready for v. When a download is needed, it triggers a background goroutine
+// with an independent timeout so the active proxy stays online and the main
+// event loop is never blocked.
+func (r *v2Runtime) ensureSingboxForTopologyAsync(v panelapi.SyncResponse) bool {
+	if !needsSingboxCompanion(v) {
+		return true
+	}
+	if _, needDownload := resolveSingboxBinary(r.cfg.dir); !needDownload {
+		return true
+	}
+	r.prefetchMu.Lock()
+	if r.prefetchRunning || time.Now().Before(r.prefetchNextTry) {
+		r.prefetchMu.Unlock()
+		return false
+	}
+	parentCtx := r.runCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	dlCtx, cancel := context.WithTimeout(parentCtx, singboxDownloadTimeout)
+	r.prefetchRunning = true
+	r.prefetchCancel = cancel
+	dir := r.cfg.dir
+	r.prefetchMu.Unlock()
+
+	log.Printf("prefetching pinned sing-box %s companion in background", pinnedSingboxVersion)
+	go func() {
+		defer cancel()
+		_, err := ensureSingboxBinary(dlCtx, dir)
+		r.prefetchMu.Lock()
+		r.prefetchRunning = false
+		r.prefetchCancel = nil
+		if err != nil {
+			r.prefetchNextTry = time.Now().Add(30 * time.Second)
+			r.prefetchMu.Unlock()
+			if parentCtx.Err() == nil {
+				log.Printf("companion sing-box download failed (will retry): %v", err)
+			}
+			return
+		}
+		r.prefetchNextTry = time.Time{}
+		r.prefetchMu.Unlock()
+		log.Printf("downloaded pinned sing-box %s companion into %s", pinnedSingboxVersion, filepath.Join(dir, "bin"))
+		select {
+		case r.prefetchReady <- struct{}{}:
+		default:
+		}
+	}()
+	return false
 }
 
 func (r *v2Runtime) activeSlots() []engineSlot {
@@ -750,6 +882,7 @@ func (r *v2Runtime) activeSlots() []engineSlot {
 }
 
 func (r *v2Runtime) closeData() {
+	r.stopCompanionMonitor()
 	closedProxies := map[*egress.Server]bool{}
 	closedEngines := map[core.Engine]bool{}
 	for _, s := range r.engines {
@@ -782,6 +915,9 @@ func (r *v2Runtime) boot(ctx context.Context) error {
 	v, err := r.slots.Candidate()
 	applyCandidateUsers := err == nil && v.Agent.AgentUID == r.cfg.uid && v.Validate() == nil
 	if !os.IsNotExist(err) {
+		if err == nil {
+			err = r.ensureSingboxReadySync(ctx, v)
+		}
 		if err == nil {
 			err = r.start(ctx, v)
 		}
@@ -832,10 +968,15 @@ func (r *v2Runtime) boot(ctx context.Context) error {
 			good = next
 		}
 	}
+	if err = r.ensureSingboxReadySync(ctx, good); err != nil {
+		return err
+	}
 	return r.start(ctx, good)
 }
 func safeFailure(err error) string {
 	switch {
+	case errors.Is(err, errCompanionDownloadFailed):
+		return "companion binary download failed"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "health probe timed out"
 	case errors.Is(err, syscall.EADDRINUSE):
@@ -1068,6 +1209,13 @@ func (r *v2Runtime) sync(ctx context.Context, push bool) (restart bool, err erro
 			if !allowed {
 				return false, ledgerErr
 			}
+			if !r.ensureSingboxForTopologyAsync(v) {
+				r.etag = ""
+				if hotErr := r.applyHot(ctx, v); hotErr != nil {
+					return false, hotErr
+				}
+				return false, ledgerErr
+			}
 			check, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_, err = r.render(check, v, &routingPlan{})
 			cancel()
@@ -1264,6 +1412,8 @@ func (r *v2Runtime) drainExternal(ctx context.Context) error {
 }
 
 func (r *v2Runtime) shutdown() error {
+	r.cancelPrefetch()
+	r.stopCompanionMonitor()
 	drainCtx, stopDrain := context.WithTimeout(context.Background(), 10*time.Second)
 	drainErr := r.drainExternal(drainCtx)
 	stopDrain()
@@ -1357,6 +1507,13 @@ func runV2(ctx context.Context, c v2Options) (int, error) {
 		select {
 		case <-ctx.Done():
 			continue
+		case name := <-r.companionDied:
+			log.Printf("companion %s exited unexpectedly; restarting to self-heal", name)
+			restart = true
+			continue
+		case <-r.prefetchReady:
+			now = time.Now()
+			syncAt = now
 		case now = <-timer.C:
 		}
 		duePush := !now.Before(pushAt)

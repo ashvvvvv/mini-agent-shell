@@ -14,27 +14,49 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"mini-agent-shell/core"
+	"mini-agent-shell/egress"
 	"mini-agent-shell/panelapi"
 )
 
 type object = map[string]any
 
 type companion struct {
-	name   string
-	port   int
-	config object
-	cmd    *exec.Cmd
+	name     string
+	port     int
+	config   object
+	cmd      *exec.Cmd
+	exited   chan struct{}
+	exitErr  error
+	stopping atomic.Bool
 }
+
+func (c *companion) alive() bool {
+	if c == nil || c.cmd == nil || c.cmd.Process == nil {
+		return false
+	}
+	if c.exited != nil {
+		select {
+		case <-c.exited:
+			return false
+		default:
+		}
+	}
+	return processAlive(c.cmd.Process)
+}
+
 type routingPlan struct {
 	routes, defaults map[string]string
 	children         []*companion
 }
 
 // One SOCKS listener for all sing-box routes, one per Mieru profile.
+// Direct, SOCKS5, and standard Shadowsocks AEAD (without plugin) run natively
+// inside egress without spawning an external companion process.
 func (p *routingPlan) prepare(v panelapi.SyncResponse) error {
 	p.routes = map[string]string{"direct": "direct"}
 	p.defaults = make(map[string]string, len(v.Nodes))
@@ -53,6 +75,18 @@ func (p *routingPlan) prepare(v panelapi.SyncResponse) error {
 				p.routes[ref] = "direct"
 				continue
 			case "socks", "socks5":
+			case "shadowsocks", "ss":
+				method := cmp.Or(o.Method, o.Cipher)
+				if strings.TrimSpace(o.Plugin) == "" && egress.IsNativeSSMethod(method) {
+					u := url.URL{
+						Scheme: "ss",
+						User:   url.UserPassword(egress.CanonicalSSMethod(method), o.Password),
+						Host:   net.JoinHostPort(o.Server, strconv.Itoa(o.ServerPort)),
+					}
+					p.routes[ref] = u.String()
+					continue
+				}
+				fallthrough
 			default:
 				child := box
 				if child == nil || kind == "mieru" {
@@ -71,7 +105,7 @@ func (p *routingPlan) prepare(v panelapi.SyncResponse) error {
 				} else {
 					box = child
 					users = append(users, object{"username": ref, "password": password})
-					rules = append(rules, object{"auth_user": []string{ref}, "outbound": ref})
+					rules = append(rules, object{"auth_user": []string{ref}, "action": "route", "outbound": ref})
 					outs = append(outs, singboxOutbound(ref, kind, o))
 				}
 				o.Server, o.ServerPort, o.Username, o.Password = "127.0.0.1", child.port, ref, password
@@ -85,8 +119,17 @@ func (p *routingPlan) prepare(v panelapi.SyncResponse) error {
 	}
 	if box != nil {
 		box.name = "singbox"
-		box.config = object{"inbounds": []object{{"type": "socks", "listen": "127.0.0.1", "listen_port": box.port, "users": users}},
-			"outbounds": outs, "route": object{"rules": rules}}
+		box.config = object{
+			"dns": object{
+				"servers": []object{{"tag": "local", "type": "local"}},
+			},
+			"inbounds":  []object{{"type": "socks", "listen": "127.0.0.1", "listen_port": box.port, "users": users}},
+			"outbounds": outs,
+			"route": object{
+				"default_domain_resolver": "local",
+				"rules":                   rules,
+			},
+		}
 	}
 	return nil
 }
@@ -181,7 +224,11 @@ func checkSingbox(ctx context.Context, bin, dir string, data []byte) error {
 		return err
 	}
 	defer os.Remove(tmp)
-	if err = exec.CommandContext(ctx, bin, "check", "-c", tmp).Run(); err != nil {
+	if out, err := exec.CommandContext(ctx, bin, "check", "-c", tmp).CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("sing-box check: %w: %s", err, msg)
+		}
 		return fmt.Errorf("sing-box check: %w", err)
 	}
 	return nil
@@ -197,7 +244,10 @@ func (c *companion) start(ctx context.Context, dir string) error {
 		return err
 	}
 	if c.name == "singbox" {
-		bin := cmp.Or(os.Getenv("MINI_AGENT_SINGBOX_OUT_BIN"), "sing-box")
+		bin, needDownload := resolveSingboxBinary(dir)
+		if needDownload {
+			return fmt.Errorf("%w: sing-box binary not found", errCompanionDownloadFailed)
+		}
 		if err = checkSingbox(ctx, bin, dir, data); err != nil {
 			return err
 		}
@@ -214,11 +264,35 @@ func (c *companion) start(ctx context.Context, dir string) error {
 		return err
 	}
 	c.config = nil
-	return c.cmd.Start()
+	if err = c.cmd.Start(); err != nil {
+		return err
+	}
+	c.exited = make(chan struct{})
+	go func() {
+		c.exitErr = c.cmd.Wait()
+		close(c.exited)
+	}()
+	return nil
 }
 
 func (c *companion) close() {
+	if c == nil || c.cmd == nil || c.cmd.Process == nil {
+		return
+	}
+	c.stopping.Store(true)
 	p := c.cmd.Process
+	if c.exited != nil {
+		if p.Signal(syscall.SIGTERM) == nil {
+			select {
+			case <-c.exited:
+				return
+			case <-time.After(time.Second):
+			}
+		}
+		_ = p.Kill()
+		<-c.exited
+		return
+	}
 	if p.Signal(syscall.SIGTERM) == nil {
 		for until := time.Now().Add(time.Second); time.Now().Before(until) && processAlive(p); {
 			time.Sleep(10 * time.Millisecond)

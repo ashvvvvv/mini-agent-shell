@@ -4,7 +4,7 @@
 
 这个项目不把 `xray`、`sing-box`、`hysteria` 或 `mita` 的源码编进二进制，而是在宿主机直接跑官方原版内核，由一个独立的 Go 进程在外部接管用户同步、流量上报、限速、踢人和链式出站；另外内置了一个原生的 SSH 隧道服务端适配器（`-core ssh`）。
 
-生产依赖包括 Go 标准库、`golang.org/x/crypto/ssh` 和 `golang.org/x/crypto/x509roots/fallback`。CI 检查生产依赖树中没有 `net/http`。Go 运行时默认软内存上限为 32 MiB。纯控制面模式下重启或升级外壳不会动宿主机原有的内核进程，也不影响在线连接；开启本地 SOCKS5 代理或使用内置 `-core ssh` 时，经由外壳转发的连接会在外壳重启时断开（外部内核进程本身不受影响）。
+生产依赖包括 Go 标准库、`golang.org/x/crypto`（SSH 与原生 Shadowsocks AEAD）和 `golang.org/x/crypto/x509roots/fallback`。CI 检查生产依赖树中没有 `net/http`。Go 运行时默认软内存上限为 64 MiB。纯控制面模式下重启或升级外壳不会动宿主机原有的内核进程，也不影响在线连接；开启本地 SOCKS5 代理或使用内置 `-core ssh` 时，经由外壳转发的连接会在外壳重启时断开（外部内核进程本身不受影响）。
 
 ## 支持的内核
 
@@ -20,7 +20,7 @@
 
 ### Linux 安装脚本
 
-打 `v*` tag 时 Actions 会发布 `linux/amd64` 和 `linux/arm64` 静态二进制以及 `SHA256SUMS.txt`。[scripts/install.sh](scripts/install.sh) 默认下载最新版本并校验 SHA256（拉不到或传 `--from-source` 时用本机 Go 编译），把 `PANEL_TOKEN` 写入权限 `0600` 的 `/etc/mini-agent-shell/<service>.env`，并注册带 `MemoryMax=64M` 的 systemd 服务。
+打 `v*` tag 时 Actions 会发布 `linux/amd64` 和 `linux/arm64` 静态二进制以及 `SHA256SUMS.txt`。[scripts/install.sh](scripts/install.sh) 默认下载最新版本并校验 SHA256（拉不到或传 `--from-source` 时用本机 Go 编译），把 `PANEL_TOKEN` 写入权限 `0600` 的 `/etc/mini-agent-shell/<service>.env`，并注册带 `MemoryMax=128M`（V2 模式 `512M`）的 systemd 服务。
 
 ```bash
 # 只安装或更新二进制到 /usr/local/bin/mini-agent-shell
@@ -239,14 +239,14 @@ curl --unix-socket /run/mini-agent-shell-xray/stats.sock "http://localhost/stats
 | `-egress-user-passthrough` | `false` | 启用本地 SOCKS5 代理按 UUID 鉴权、计费、限速和踢人 |
 | `-egress-listen` | `""` | 本地 SOCKS5 监听地址（启用时默认 `127.0.0.1:0`） |
 | `-node-rate-mbps` | `0` | 节点级双向共享限速（Mbps，`0` 不限） |
-| `-upstream` | `""` | 出口上游：`direct` 或 `socks5://[user:pass@]host:port`（`socks5h://`） |
+| `-upstream` | `""` | 出口上游：`direct`、`socks5://[user:pass@]host:port`（`socks5h://`）或标准 SS AEAD `ss://method:password@host:port` |
 | `-panel-url` / `-panel-token` | `""` | 面板地址和通信 Token |
 | `-panel-node-id` / `-panel-node-type` | `""` | 单节点 ID 和类型 |
 | `-panel-every` | `1m` | 用户同步与流量上报周期 |
 | `-state-file` | `""` | V1 未上报流量检查点默认关闭，V2 默认使用状态目录下的 `outbox.json` |
 | `-users` | `""` | 本地静态用户 JSON（无面板调试用） |
 | `-api` | `unix:/tmp/mini-agent-shell.sock` | 只读状态接口监听地址，留空关闭 |
-| `-procs` / `-mem-limit-mb` / `-gc-percent` | `1` / `32` / `50` | 运行时 `GOMAXPROCS` / `GOMEMLIMIT` / `GOGC` |
+| `-procs` / `-mem-limit-mb` / `-gc-percent` | `1` / `64` / `50` | 运行时 `GOMAXPROCS` / `GOMEMLIMIT` / `GOGC` |
 
 ### 环境变量
 
@@ -269,7 +269,7 @@ mini-agent-shell -panel-v2 -core xray -topology-attach -egress-user-passthrough 
 ```
 
 - 通过进程管理器运行。收到新拓扑或 `SIGHUP` 后，进程完成末次采样、持久化和有时限的推送，再以 `75` 退出。重启时验证候选配置和监听，成功后晋升，失败则回退。`-retry-topology` 可单次清除失败锁，避免把它写入长期启动参数。`nodes: []` 关闭业务服务，继续对账和接收新配置。
-- 默认由外壳生成配置并直接启动 Xray、sing-box 或 Hysteria（`-exec-start` 可覆盖命令，Mita 通过现有守护进程 CLI 加载配置）；接管宿主机现有内核时加 `-topology-attach`。当面板下发跨协议出站目录时，外壳按需拉起回环出站伴生进程（可通过 `MINI_AGENT_SINGBOX_OUT_BIN`、`MINI_AGENT_MIERU_BIN` 指定伴生二进制路径）。
+- 默认由外壳生成配置并直接启动 Xray、sing-box 或 Hysteria（`-exec-start` 可覆盖命令，Mita 通过现有守护进程 CLI 加载配置）；接管宿主机现有内核时加 `-topology-attach`。当面板下发跨协议出站目录时：`direct`、`socks5` 以及标准 Shadowsocks AEAD（`aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`，无 plugin）直接由外壳原生出站，不启动额外进程；`SS-2022` / `VLESS` / `Hysteria2` / `Trojan` / `AnyTLS` 等协议由外壳按需拉起回环 `sing-box` 伴生进程（优先使用 `MINI_AGENT_SINGBOX_OUT_BIN` 或宿主机 `PATH` 中的最新 `sing-box`，未安装时后台异步流式下载锁定版本并校验 SHA-256 到 `$STATE_DIR/bin/`，伴生进程异常退出会自动触发重启自愈；Mieru 出站可通过 `MINI_AGENT_MIERU_BIN` 指定路径）。
 - SSH 存量节点使用 `-key` 指定原有私钥路径，面板下发的每入站 Ed25519 私钥优先；核对公钥指纹可运行 `mini-agent-shell export-hostkey --key /etc/mini-agent-shell/ssh_host_ed25519_key --public-only`。
 - V2 默认使用状态目录下的 `outbox.json` 与 `.acked-ring.jsonl`（默认保留 72 小时）保障幂等上报与超窗对账恢复。
 

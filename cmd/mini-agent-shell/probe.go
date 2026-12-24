@@ -87,10 +87,10 @@ func probeEngineSlots(ctx context.Context, c v2Options, slots []engineSlot, chil
 			}
 		}
 		for _, child := range children {
-			p := child.cmd.Process
-			if !processAlive(p) {
+			if !child.alive() {
 				return fmt.Errorf("%s companion exited during startup", child.name)
 			}
+			p := child.cmd.Process
 			owner := c
 			owner.managedPID = p.Pid
 			if ready && listenersReady(ctx, owner, map[listenerKey]string{{"tcp", child.port}: "127.0.0.1"}) {

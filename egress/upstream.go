@@ -26,8 +26,9 @@ type udpTargetRelay interface {
 	Close() error
 }
 
-// ParseUpstream builds either a direct dialer (empty / "direct") or a pure-stdlib
-// chained SOCKS5 upstream dialer ("socks5://[user:pass@]host:port" or "socks5h://...").
+// ParseUpstream builds a direct dialer (empty / "direct"), a chained SOCKS5
+// upstream dialer ("socks5://..." / "socks5h://..."), or a native Shadowsocks
+// AEAD upstream dialer ("ss://method:password@host:port").
 func ParseUpstream(raw string) (upstreamDialer, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" || strings.EqualFold(v, "direct") {
@@ -38,8 +39,11 @@ func ParseUpstream(raw string) (upstreamDialer, error) {
 		return nil, fmt.Errorf("invalid upstream url %q: %w", raw, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
+	if scheme == "ss" {
+		return parseSSUpstream(u, raw)
+	}
 	if scheme != "socks5" && scheme != "socks5h" {
-		return nil, fmt.Errorf("unsupported upstream scheme %q (supported: direct, socks5://, socks5h://)", u.Scheme)
+		return nil, fmt.Errorf("unsupported upstream scheme %q (supported: direct, socks5://, socks5h://, ss://)", u.Scheme)
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("upstream %q missing host:port", raw)
