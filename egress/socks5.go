@@ -87,22 +87,23 @@ type Options struct {
 //   - Dynamic per-UUID auth, accounting, bidirectional rate limiting & instant kick
 //   - Direct or chained SOCKS5 upstream forwarding (TCP + UDP)
 type Server struct {
-	opts            Options
-	hook            *core.TrafficHook
-	upstreamMu      sync.RWMutex
-	defaultUpstream upstreamDialer
-	upstreams       map[string]upstreamDialer
-	defaults        map[string]string
-	routeUsers      map[string]string
-	ln              net.Listener
-	host            string
-	port            int
-	username        string
-	password        string
-	inboundTag      atomic.Value // stores string; allows updating discovered tag after engine.Start()
-	ctx             context.Context
-	cancel          context.CancelFunc
-	wg              sync.WaitGroup
+	opts             Options
+	hook             *core.TrafficHook
+	upstreamMu       sync.RWMutex
+	defaultUpstream  upstreamDialer
+	upstreams        map[string]upstreamDialer
+	defaults         map[string]string
+	routeUsers       map[string]string
+	ln               net.Listener
+	loopbackListener bool
+	host             string
+	port             int
+	username         string
+	password         string
+	inboundTag       atomic.Value // stores string; allows updating discovered tag after engine.Start()
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
 }
 
 func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
@@ -129,7 +130,8 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 		}
 	}
 
-	ln, err := net.Listen("tcp", listen)
+	lc := net.ListenConfig{Control: loopbackTCPControl}
+	ln, err := lc.Listen(context.Background(), "tcp", listen)
 	if err != nil {
 		return nil, fmt.Errorf("listen local socks5 egress %q: %w", listen, err)
 	}
@@ -145,16 +147,17 @@ func StartServer(opts Options, hook *core.TrafficHook) (*Server, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		opts:            opts,
-		hook:            hook,
-		defaultUpstream: up,
-		ln:              ln,
-		host:            host,
-		port:            ta.Port,
-		username:        user,
-		password:        pass,
-		ctx:             ctx,
-		cancel:          cancel,
+		opts:             opts,
+		hook:             hook,
+		defaultUpstream:  up,
+		ln:               ln,
+		loopbackListener: isLoopbackAddr(ln.Addr()),
+		host:             host,
+		port:             ta.Port,
+		username:         user,
+		password:         pass,
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 	s.inboundTag.Store(opts.InboundTag)
 	s.wg.Add(1)
@@ -270,6 +273,9 @@ func (s *Server) acceptLoop() {
 		conn, err := s.ln.Accept()
 		if err != nil {
 			return
+		}
+		if !s.loopbackListener || runtime.GOOS != "linux" {
+			tuneLoopbackConn(conn)
 		}
 		s.wg.Add(1)
 		go func() {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,7 +58,7 @@ func ParseUpstream(raw string) (upstreamDialer, error) {
 		addr:   u.Host,
 		user:   user,
 		pass:   pass,
-		dialer: net.Dialer{Timeout: 10 * time.Second},
+		dialer: net.Dialer{Timeout: 10 * time.Second, Control: loopbackTCPControl},
 	}, nil
 }
 
@@ -131,6 +132,11 @@ func (u *socks5Upstream) dialAndAuth(ctx context.Context) (net.Conn, error) {
 	conn, err := u.dialer.DialContext(ctx, "tcp", u.addr)
 	if err != nil {
 		return nil, err
+	}
+	// On Linux, dialing 0.0.0.0/[::] connects over loopback without triggering
+	// loopbackTCPControl; tuneLoopbackConn stays a no-op for WAN connections.
+	if runtime.GOOS != "linux" || !isLoopbackHostPort(u.addr) {
+		tuneLoopbackConn(conn)
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
