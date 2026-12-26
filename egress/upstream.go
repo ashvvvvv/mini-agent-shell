@@ -15,7 +15,12 @@ import (
 	"time"
 )
 
-var socks5UDPNegativeCacheTTL = 5 * time.Minute
+var (
+	socks5UDPNegativeCacheTTL   = 30 * time.Minute
+	socks5IPv6NegativeCacheTTL  = 30 * time.Minute
+	socks5NegativeProbeRetryTTL = 5 * time.Minute
+	socks5AsyncProbeTimeout     = 10 * time.Second
+)
 
 type socks5ReplyError struct {
 	cmd byte
@@ -138,11 +143,21 @@ func (r *directUDPRelay) Close() error {
 // --- Chained SOCKS5 Upstream (RFC 1928 TCP CONNECT + UDP ASSOCIATE) ---
 
 type socks5Upstream struct {
-	addr                string
-	user                string
-	pass                string
-	dialer              net.Dialer
+	addr   string
+	user   string
+	pass   string
+	dialer net.Dialer
+
 	udpUnsupportedUntil atomic.Int64
+	udpProbing          atomic.Bool
+
+	ipv6UnsupportedUntil atomic.Int64
+	ipv6Probing          atomic.Bool
+	ipv6Mu               sync.Mutex
+	ipv6FirstPrefix      [4]byte
+	ipv6HasFirstPrefix   bool
+	ipv6ProbeHost        string
+	ipv6ProbePort        int
 }
 
 func (u *socks5Upstream) dialAndAuth(ctx context.Context) (net.Conn, error) {
@@ -214,7 +229,161 @@ func (u *socks5Upstream) dialAndAuth(ctx context.Context) (net.Conn, error) {
 	return conn, nil
 }
 
+func globalIPv6Literal(host string) (net.IP, bool) {
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() != nil {
+		return nil, false
+	}
+	ip16 := ip.To16()
+	if ip16 == nil || !ip16.IsGlobalUnicast() || ip16.IsPrivate() {
+		return nil, false
+	}
+	return ip16, true
+}
+
+func (u *socks5Upstream) clearIPv6Unsupported() {
+	u.ipv6UnsupportedUntil.Store(0)
+	u.ipv6Mu.Lock()
+	u.ipv6HasFirstPrefix = false
+	u.ipv6Mu.Unlock()
+}
+
+func (u *socks5Upstream) recordIPv6Unsupported(ip16 net.IP, host string, port int, rep byte) {
+	ttl := socks5IPv6NegativeCacheTTL
+	if ttl <= 0 {
+		return
+	}
+	u.ipv6Mu.Lock()
+	defer u.ipv6Mu.Unlock()
+	if rep == socks5RepAtypNotSupported {
+		u.ipv6ProbeHost = host
+		u.ipv6ProbePort = port
+		u.ipv6UnsupportedUntil.Store(time.Now().Add(ttl).UnixNano())
+		return
+	}
+	if rep != socks5RepNetUnreachable || len(ip16) < 4 {
+		return
+	}
+	var prefix [4]byte
+	copy(prefix[:], ip16[:4])
+	if !u.ipv6HasFirstPrefix {
+		u.ipv6FirstPrefix = prefix
+		u.ipv6HasFirstPrefix = true
+		return
+	}
+	if prefix != u.ipv6FirstPrefix {
+		u.ipv6ProbeHost = host
+		u.ipv6ProbePort = port
+		u.ipv6UnsupportedUntil.Store(time.Now().Add(ttl).UnixNano())
+	}
+}
+
+func (u *socks5Upstream) triggerAsyncIPv6Probe(fallbackHost string, fallbackPort int) {
+	if !u.ipv6Probing.CompareAndSwap(false, true) {
+		return
+	}
+	u.ipv6Mu.Lock()
+	host, port := u.ipv6ProbeHost, u.ipv6ProbePort
+	u.ipv6Mu.Unlock()
+	if host == "" || port <= 0 {
+		host, port = fallbackHost, fallbackPort
+	}
+	go func() {
+		defer u.ipv6Probing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), socks5AsyncProbeTimeout)
+		defer cancel()
+		conn, err := u.dialAndAuth(ctx)
+		if err != nil {
+			u.renewIPv6Backoff(socks5NegativeProbeRetryTTL)
+			return
+		}
+		defer conn.Close()
+		if err := writeSocks5Request(conn, socks5CmdConnect, host, port); err != nil {
+			u.renewIPv6Backoff(socks5NegativeProbeRetryTTL)
+			return
+		}
+		rep, _, _, err := readSocks5Reply(conn)
+		if err != nil {
+			u.renewIPv6Backoff(socks5NegativeProbeRetryTTL)
+			return
+		}
+		if rep == socks5RepSuccess || rep == socks5RepConnRefused {
+			u.clearIPv6Unsupported()
+			return
+		}
+		if rep == socks5RepNetUnreachable || rep == socks5RepAtypNotSupported {
+			u.renewIPv6Backoff(socks5IPv6NegativeCacheTTL)
+			return
+		}
+		u.renewIPv6Backoff(socks5NegativeProbeRetryTTL)
+	}()
+}
+
+func (u *socks5Upstream) renewIPv6Backoff(ttl time.Duration) {
+	if ttl <= 0 {
+		u.clearIPv6Unsupported()
+		return
+	}
+	if u.ipv6UnsupportedUntil.Load() > 0 {
+		u.ipv6UnsupportedUntil.Store(time.Now().Add(ttl).UnixNano())
+	}
+}
+
+func (u *socks5Upstream) triggerAsyncUDPProbe() {
+	if !u.udpProbing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer u.udpProbing.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), socks5AsyncProbeTimeout)
+		defer cancel()
+		ctrlConn, err := u.dialAndAuth(ctx)
+		if err != nil {
+			u.renewUDPBackoff(socks5NegativeProbeRetryTTL)
+			return
+		}
+		defer ctrlConn.Close()
+		if err := writeSocks5Request(ctrlConn, socks5CmdUDPAssociate, "0.0.0.0", 0); err != nil {
+			u.renewUDPBackoff(socks5NegativeProbeRetryTTL)
+			return
+		}
+		rep, _, bindPort, err := readSocks5Reply(ctrlConn)
+		if err != nil {
+			u.renewUDPBackoff(socks5NegativeProbeRetryTTL)
+			return
+		}
+		if rep == socks5RepSuccess && bindPort > 0 {
+			u.udpUnsupportedUntil.Store(0)
+			return
+		}
+		if rep == socks5RepRulesetNotAllowed || rep == socks5RepCmdNotSupported {
+			u.renewUDPBackoff(socks5UDPNegativeCacheTTL)
+			return
+		}
+		u.renewUDPBackoff(socks5NegativeProbeRetryTTL)
+	}()
+}
+
+func (u *socks5Upstream) renewUDPBackoff(ttl time.Duration) {
+	if ttl <= 0 {
+		u.udpUnsupportedUntil.Store(0)
+		return
+	}
+	if u.udpUnsupportedUntil.Load() > 0 {
+		u.udpUnsupportedUntil.Store(time.Now().Add(ttl).UnixNano())
+	}
+}
+
 func (u *socks5Upstream) DialTCP(ctx context.Context, dstHost string, dstPort int) (net.Conn, error) {
+	v6IP, isV6 := globalIPv6Literal(dstHost)
+	if isV6 {
+		if until := u.ipv6UnsupportedUntil.Load(); until > 0 {
+			if time.Now().UnixNano() >= until {
+				u.triggerAsyncIPv6Probe(dstHost, dstPort)
+			}
+			return nil, socks5ReplyError{cmd: socks5CmdConnect, rep: socks5RepNetUnreachable}
+		}
+	}
 	conn, err := u.dialAndAuth(ctx)
 	if err != nil {
 		return nil, err
@@ -230,14 +399,27 @@ func (u *socks5Upstream) DialTCP(ctx context.Context, dstHost string, dstPort in
 	}
 	if rep != socks5RepSuccess {
 		_ = conn.Close()
+		if isV6 {
+			if rep == socks5RepConnRefused {
+				u.clearIPv6Unsupported()
+			} else if rep == socks5RepNetUnreachable || rep == socks5RepAtypNotSupported {
+				u.recordIPv6Unsupported(v6IP, dstHost, dstPort, rep)
+			}
+		}
 		return nil, socks5ReplyError{cmd: socks5CmdConnect, rep: rep}
+	}
+	if isV6 {
+		u.clearIPv6Unsupported()
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
 func (u *socks5Upstream) OpenUDP(ctx context.Context) (udpTargetRelay, error) {
-	if until := u.udpUnsupportedUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+	if until := u.udpUnsupportedUntil.Load(); until > 0 {
+		if time.Now().UnixNano() >= until {
+			u.triggerAsyncUDPProbe()
+		}
 		return nil, socks5ReplyError{cmd: socks5CmdUDPAssociate, rep: socks5RepCmdNotSupported}
 	}
 	ctrlConn, err := u.dialAndAuth(ctx)

@@ -523,12 +523,22 @@ func TestInboundUpstreamsAndDynamicIsolation(t *testing.T) {
 	}
 }
 
-func TestChainedSOCKS5ErrorPassthroughAndUDPNegativeCache(t *testing.T) {
-	origTTL := socks5UDPNegativeCacheTTL
-	socks5UDPNegativeCacheTTL = 150 * time.Millisecond
-	t.Cleanup(func() { socks5UDPNegativeCacheTTL = origTTL })
+func TestChainedSOCKS5ErrorPassthroughAndNegativeCaches(t *testing.T) {
+	origUDPTTL := socks5UDPNegativeCacheTTL
+	origV6TTL := socks5IPv6NegativeCacheTTL
+	origRetryTTL := socks5NegativeProbeRetryTTL
+	socks5UDPNegativeCacheTTL = 120 * time.Millisecond
+	socks5IPv6NegativeCacheTTL = 120 * time.Millisecond
+	socks5NegativeProbeRetryTTL = 60 * time.Millisecond
+	t.Cleanup(func() {
+		socks5UDPNegativeCacheTTL = origUDPTTL
+		socks5IPv6NegativeCacheTTL = origV6TTL
+		socks5NegativeProbeRetryTTL = origRetryTTL
+	})
 
-	var allowUDP atomic.Bool
+	var allowUDP, allowV6 atomic.Bool
+	var v6ReplyCode atomic.Int32
+	v6ReplyCode.Store(int32(socks5RepNetUnreachable))
 	var udpDials, connectDials atomic.Int32
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -571,7 +581,11 @@ func TestChainedSOCKS5ErrorPassthroughAndUDPNegativeCache(t *testing.T) {
 				case socks5CmdConnect:
 					connectDials.Add(1)
 					if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
-						_ = writeSocks5Reply(conn, socks5RepNetUnreachable, net.IPv4zero, 0)
+						if allowV6.Load() {
+							_ = writeSocks5Reply(conn, socks5RepSuccess, net.IPv4(127, 0, 0, 1), 443)
+							return
+						}
+						_ = writeSocks5Reply(conn, byte(v6ReplyCode.Load()), net.IPv4zero, 0)
 						return
 					}
 					_ = writeSocks5Reply(conn, socks5RepRulesetNotAllowed, net.IPv4zero, 0)
@@ -609,7 +623,13 @@ func TestChainedSOCKS5ErrorPassthroughAndUDPNegativeCache(t *testing.T) {
 		return rep[1]
 	}
 
-	// 1. Upstream rejects UDP ASSOCIATE with 0x02 -> client gets 0x07, second call hits negative cache (no upstream dial).
+	makeV6Req := func(ipStr string) []byte {
+		ip := net.ParseIP(ipStr).To16()
+		req := append([]byte{0x05, socks5CmdConnect, 0x00, socks5AtypIPv6}, ip...)
+		return append(req, 0x01, 0xbb)
+	}
+
+	// 1. UDP negative cache: first rejection caches 0x07; second hits cache without upstream dial.
 	udpReq := []byte{0x05, socks5CmdUDPAssociate, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
 	if rep := sendReq(udpReq); rep != socks5RepCmdNotSupported {
 		t.Fatalf("first UDP rep = 0x%02x, want 0x07", rep)
@@ -621,32 +641,102 @@ func TestChainedSOCKS5ErrorPassthroughAndUDPNegativeCache(t *testing.T) {
 		t.Fatalf("expected 1 upstream UDP dial during cache window, got %d", got)
 	}
 
-	// After TTL expires, upstream is re-probed and recovers once UDP is enabled.
+	// After TTL expires, foreground call stays non-blocking (0x07) while kicking off async re-probe;
+	// once async probe completes with UDP enabled, the next call succeeds (0x00).
 	allowUDP.Store(true)
-	time.Sleep(180 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
+	if rep := sendReq(udpReq); rep != socks5RepCmdNotSupported {
+		t.Fatalf("stale-while-revalidate UDP rep = 0x%02x, want immediate 0x07", rep)
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && udpDials.Load() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Brief yield for probe goroutine to clear cache flag.
+	time.Sleep(25 * time.Millisecond)
 	if rep := sendReq(udpReq); rep != socks5RepSuccess {
 		t.Fatalf("recovered UDP rep = 0x%02x, want 0x00", rep)
 	}
-	if got := udpDials.Load(); got != 2 {
-		t.Fatalf("expected 2 upstream UDP dials after TTL expiry, got %d", got)
+	if got := udpDials.Load(); got != 3 {
+		t.Fatalf("expected 3 upstream UDP dials (initial + async probe + recovered), got %d", got)
 	}
 
-	// 2. CONNECT preserves upstream 0x03 (IPv6 NetUnreachable) and 0x02 (Ruleset) WITHOUT negative caching IPv6.
-	v6IP := net.ParseIP("2606:4700:4700::1111").To16()
-	v6Req := append([]byte{0x05, socks5CmdConnect, 0x00, socks5AtypIPv6}, v6IP...)
-	v6Req = append(v6Req, 0x01, 0xbb)
-	if rep := sendReq(v6Req); rep != socks5RepNetUnreachable {
-		t.Fatalf("IPv6 CONNECT rep #1 = 0x%02x, want 0x03", rep)
+	// 2. IPv6 negative cache with two-prefix guard against single-destination false positives:
+	//    - Two 0x03 failures in the SAME /32 prefix (2606:4700::/32) must NOT activate global cache.
+	//    - Non-global IPv6 (fc00::1) must NEVER poison global cache.
+	v6CF1 := makeV6Req("2606:4700:4700::1111")
+	v6CF2 := makeV6Req("2606:4700:4700::1001")
+	v6Priv := makeV6Req("fc00::1")
+	v6Google := makeV6Req("2001:4860:4860::8888")
+	v6Quad9 := makeV6Req("2620:fe::fe")
+
+	if rep := sendReq(v6Priv); rep != socks5RepNetUnreachable {
+		t.Fatalf("private IPv6 rep = 0x%02x, want 0x03", rep)
 	}
-	if rep := sendReq(v6Req); rep != socks5RepNetUnreachable {
-		t.Fatalf("IPv6 CONNECT rep #2 = 0x%02x, want 0x03", rep)
+	if rep := sendReq(v6CF1); rep != socks5RepNetUnreachable {
+		t.Fatalf("IPv6 prefix1 #1 rep = 0x%02x, want 0x03", rep)
 	}
+	if rep := sendReq(v6CF2); rep != socks5RepNetUnreachable {
+		t.Fatalf("IPv6 prefix1 #2 rep = 0x%02x, want 0x03", rep)
+	}
+	if got := connectDials.Load(); got != 3 {
+		t.Fatalf("same /32 prefix should not trigger cache yet: dials=%d, want 3", got)
+	}
+
+	// Second distinct /32 global prefix (2001:4860::/32) confirms upstream lacks IPv6 and activates cache.
+	if rep := sendReq(v6Google); rep != socks5RepNetUnreachable {
+		t.Fatalf("IPv6 prefix2 rep = 0x%02x, want 0x03", rep)
+	}
+	if got := connectDials.Load(); got != 4 {
+		t.Fatalf("dials after 2nd prefix = %d, want 4", got)
+	}
+
+	// Subsequent IPv6 request (even a third prefix!) fast-fails locally with 0x03 without dialing upstream.
+	if rep := sendReq(v6Quad9); rep != socks5RepNetUnreachable {
+		t.Fatalf("cached IPv6 rep = 0x%02x, want 0x03", rep)
+	}
+	if got := connectDials.Load(); got != 4 {
+		t.Fatalf("cached IPv6 must not dial upstream: dials=%d, want 4", got)
+	}
+
+	// Domain and IPv4 CONNECT requests are completely unaffected by the IPv6 cache.
 	domReq := append([]byte{0x05, socks5CmdConnect, 0x00, socks5AtypDomain, byte(len("blocked.test"))}, []byte("blocked.test")...)
 	domReq = append(domReq, 0x01, 0xbb)
 	if rep := sendReq(domReq); rep != socks5RepRulesetNotAllowed {
 		t.Fatalf("domain CONNECT rep = 0x%02x, want 0x02", rep)
 	}
-	if got := connectDials.Load(); got != 3 {
-		t.Fatalf("expected all 3 CONNECT requests to reach upstream without IPv6 negative cache, got %d", got)
+	if got := connectDials.Load(); got != 5 {
+		t.Fatalf("domain CONNECT must still reach upstream: dials=%d, want 5", got)
+	}
+
+	// After IPv6 TTL expires, foreground call still returns 0x03 immediately while async probe detects recovery.
+	allowV6.Store(true)
+	time.Sleep(150 * time.Millisecond)
+	if rep := sendReq(v6Quad9); rep != socks5RepNetUnreachable {
+		t.Fatalf("stale-while-revalidate IPv6 rep = 0x%02x, want immediate 0x03", rep)
+	}
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) && connectDials.Load() < 6 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if rep := sendReq(v6Quad9); rep != socks5RepSuccess {
+		t.Fatalf("recovered IPv6 rep = 0x%02x, want 0x00", rep)
+	}
+	if got := connectDials.Load(); got != 7 {
+		t.Fatalf("expected 7 total CONNECT dials after async IPv6 recovery, got %d", got)
+	}
+
+	// 3. Explicit 0x08 (ATYP not supported) activates IPv6 cache immediately on first call.
+	allowV6.Store(false)
+	v6ReplyCode.Store(int32(socks5RepAtypNotSupported))
+	if rep := sendReq(v6CF1); rep != socks5RepAtypNotSupported {
+		t.Fatalf("IPv6 0x08 rep = 0x%02x, want 0x08", rep)
+	}
+	if rep := sendReq(v6Google); rep != socks5RepNetUnreachable {
+		t.Fatalf("cached IPv6 after 0x08 rep = 0x%02x, want 0x03", rep)
+	}
+	if got := connectDials.Load(); got != 8 {
+		t.Fatalf("0x08 must cache immediately on first call: dials=%d, want 8", got)
 	}
 }
