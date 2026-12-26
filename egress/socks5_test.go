@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -519,5 +520,133 @@ func TestInboundUpstreamsAndDynamicIsolation(t *testing.T) {
 			}
 		}
 		conn.Close()
+	}
+}
+
+func TestChainedSOCKS5ErrorPassthroughAndUDPNegativeCache(t *testing.T) {
+	origTTL := socks5UDPNegativeCacheTTL
+	socks5UDPNegativeCacheTTL = 150 * time.Millisecond
+	t.Cleanup(func() { socks5UDPNegativeCacheTTL = origTTL })
+
+	var allowUDP atomic.Bool
+	var udpDials, connectDials atomic.Int32
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var greet [2]byte
+				if _, err := io.ReadFull(conn, greet[:]); err != nil {
+					return
+				}
+				methods := make([]byte, greet[1])
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				_, _ = conn.Write([]byte{0x05, 0x00})
+				cmd, host, _, err := readSocks5Request(conn)
+				if err != nil {
+					return
+				}
+				switch cmd {
+				case socks5CmdUDPAssociate:
+					udpDials.Add(1)
+					if !allowUDP.Load() {
+						_ = writeSocks5Reply(conn, socks5RepRulesetNotAllowed, net.IPv4zero, 0)
+						return
+					}
+					_ = writeSocks5Reply(conn, socks5RepSuccess, net.IPv4(127, 0, 0, 1), 19999)
+					var hold [1]byte
+					_, _ = conn.Read(hold[:])
+				case socks5CmdConnect:
+					connectDials.Add(1)
+					if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+						_ = writeSocks5Reply(conn, socks5RepNetUnreachable, net.IPv4zero, 0)
+						return
+					}
+					_ = writeSocks5Reply(conn, socks5RepRulesetNotAllowed, net.IPv4zero, 0)
+				}
+			}(c)
+		}
+	}()
+
+	srv, err := StartServer(Options{
+		ListenAddr:  "127.0.0.1:0",
+		UpstreamURL: "socks5://" + ln.Addr().String(),
+		RequireAuth: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ep := srv.Endpoint()
+
+	sendReq := func(req []byte) byte {
+		t.Helper()
+		c, st := dialSocks5WithCreds(t, srv.Addr(), ep.Username, ep.Password)
+		if st != 0x00 {
+			t.Fatalf("auth status = %d", st)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Write(req); err != nil {
+			t.Fatal(err)
+		}
+		var rep [10]byte
+		if _, err := io.ReadFull(c, rep[:]); err != nil {
+			t.Fatal(err)
+		}
+		return rep[1]
+	}
+
+	// 1. Upstream rejects UDP ASSOCIATE with 0x02 -> client gets 0x07, second call hits negative cache (no upstream dial).
+	udpReq := []byte{0x05, socks5CmdUDPAssociate, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+	if rep := sendReq(udpReq); rep != socks5RepCmdNotSupported {
+		t.Fatalf("first UDP rep = 0x%02x, want 0x07", rep)
+	}
+	if rep := sendReq(udpReq); rep != socks5RepCmdNotSupported {
+		t.Fatalf("cached UDP rep = 0x%02x, want 0x07", rep)
+	}
+	if got := udpDials.Load(); got != 1 {
+		t.Fatalf("expected 1 upstream UDP dial during cache window, got %d", got)
+	}
+
+	// After TTL expires, upstream is re-probed and recovers once UDP is enabled.
+	allowUDP.Store(true)
+	time.Sleep(180 * time.Millisecond)
+	if rep := sendReq(udpReq); rep != socks5RepSuccess {
+		t.Fatalf("recovered UDP rep = 0x%02x, want 0x00", rep)
+	}
+	if got := udpDials.Load(); got != 2 {
+		t.Fatalf("expected 2 upstream UDP dials after TTL expiry, got %d", got)
+	}
+
+	// 2. CONNECT preserves upstream 0x03 (IPv6 NetUnreachable) and 0x02 (Ruleset) WITHOUT negative caching IPv6.
+	v6IP := net.ParseIP("2606:4700:4700::1111").To16()
+	v6Req := append([]byte{0x05, socks5CmdConnect, 0x00, socks5AtypIPv6}, v6IP...)
+	v6Req = append(v6Req, 0x01, 0xbb)
+	if rep := sendReq(v6Req); rep != socks5RepNetUnreachable {
+		t.Fatalf("IPv6 CONNECT rep #1 = 0x%02x, want 0x03", rep)
+	}
+	if rep := sendReq(v6Req); rep != socks5RepNetUnreachable {
+		t.Fatalf("IPv6 CONNECT rep #2 = 0x%02x, want 0x03", rep)
+	}
+	domReq := append([]byte{0x05, socks5CmdConnect, 0x00, socks5AtypDomain, byte(len("blocked.test"))}, []byte("blocked.test")...)
+	domReq = append(domReq, 0x01, 0xbb)
+	if rep := sendReq(domReq); rep != socks5RepRulesetNotAllowed {
+		t.Fatalf("domain CONNECT rep = 0x%02x, want 0x02", rep)
+	}
+	if got := connectDials.Load(); got != 3 {
+		t.Fatalf("expected all 3 CONNECT requests to reach upstream without IPv6 negative cache, got %d", got)
 	}
 }

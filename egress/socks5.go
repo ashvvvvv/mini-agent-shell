@@ -38,6 +38,7 @@ const (
 
 	socks5RepSuccess          = 0x00
 	socks5RepServerFailure    = 0x01
+	socks5RepRulesetNotAllowed = 0x02
 	socks5RepNetUnreachable   = 0x03
 	socks5RepHostUnreachable  = 0x04
 	socks5RepConnRefused      = 0x05
@@ -568,19 +569,27 @@ func (s *Server) sessionControls(ident authIdentity) (storage *counter.TrafficSt
 	return storage, nodeRx, nodeTx, userRx, userTx
 }
 
+func socks5ReplyForErr(err error, fallback byte) byte {
+	var s5Err socks5ReplyError
+	if errors.As(err, &s5Err) && s5Err.rep >= socks5RepServerFailure && s5Err.rep <= socks5RepAtypNotSupported {
+		return s5Err.rep
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "refused") {
+		return socks5RepConnRefused
+	}
+	if strings.Contains(msg, "network is unreachable") {
+		return socks5RepNetUnreachable
+	}
+	return fallback
+}
+
 func (s *Server) handleConnect(clientConn net.Conn, ident authIdentity, dstHost string, dstPort int) {
 	dialCtx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
 	target, err := ident.upstream.DialTCP(dialCtx, dstHost, dstPort)
 	cancel()
 	if err != nil {
-		rep := byte(socks5RepHostUnreachable)
-		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "refused") {
-			rep = socks5RepConnRefused
-		} else if strings.Contains(msg, "network is unreachable") {
-			rep = socks5RepNetUnreachable
-		}
-		_ = writeSocks5Reply(clientConn, rep, net.IPv4zero, 0)
+		_ = writeSocks5Reply(clientConn, socks5ReplyForErr(err, socks5RepHostUnreachable), net.IPv4zero, 0)
 		return
 	}
 	defer target.Close()
@@ -704,6 +713,13 @@ func writeFull(w io.Writer, b []byte) (int, error) {
 }
 
 func (s *Server) handleUDPAssociate(ctrlConn net.Conn, ident authIdentity) {
+	remoteRelay, err := ident.upstream.OpenUDP(s.ctx)
+	if err != nil {
+		_ = writeSocks5Reply(ctrlConn, socks5ReplyForErr(err, socks5RepServerFailure), net.IPv4zero, 0)
+		return
+	}
+	defer remoteRelay.Close()
+
 	bindIP := net.IPv4(127, 0, 0, 1)
 	if ta, ok := ctrlConn.LocalAddr().(*net.TCPAddr); ok && ta != nil && ta.IP != nil && !ta.IP.IsUnspecified() {
 		bindIP = ta.IP
@@ -716,13 +732,6 @@ func (s *Server) handleUDPAssociate(ctrlConn net.Conn, ident authIdentity) {
 	defer clientUDP.Close()
 	_ = clientUDP.SetReadBuffer(1 << 20)
 	_ = clientUDP.SetWriteBuffer(1 << 20)
-
-	remoteRelay, err := ident.upstream.OpenUDP(s.ctx)
-	if err != nil {
-		_ = writeSocks5Reply(ctrlConn, socks5RepServerFailure, net.IPv4zero, 0)
-		return
-	}
-	defer remoteRelay.Close()
 
 	relayPort := clientUDP.LocalAddr().(*net.UDPAddr).Port
 	if err := writeSocks5Reply(ctrlConn, socks5RepSuccess, bindIP, relayPort); err != nil {

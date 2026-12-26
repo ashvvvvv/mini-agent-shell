@@ -11,8 +11,20 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var socks5UDPNegativeCacheTTL = 5 * time.Minute
+
+type socks5ReplyError struct {
+	cmd byte
+	rep byte
+}
+
+func (e socks5ReplyError) Error() string {
+	return fmt.Sprintf("upstream socks5 cmd=%d failed (reply=%d)", e.cmd, e.rep)
+}
 
 type upstreamDialer interface {
 	DialTCP(ctx context.Context, dstHost string, dstPort int) (net.Conn, error)
@@ -126,10 +138,11 @@ func (r *directUDPRelay) Close() error {
 // --- Chained SOCKS5 Upstream (RFC 1928 TCP CONNECT + UDP ASSOCIATE) ---
 
 type socks5Upstream struct {
-	addr   string
-	user   string
-	pass   string
-	dialer net.Dialer
+	addr                string
+	user                string
+	pass                string
+	dialer              net.Dialer
+	udpUnsupportedUntil atomic.Int64
 }
 
 func (u *socks5Upstream) dialAndAuth(ctx context.Context) (net.Conn, error) {
@@ -217,13 +230,16 @@ func (u *socks5Upstream) DialTCP(ctx context.Context, dstHost string, dstPort in
 	}
 	if rep != socks5RepSuccess {
 		_ = conn.Close()
-		return nil, fmt.Errorf("upstream socks5 connect failed (reply=%d)", rep)
+		return nil, socks5ReplyError{cmd: socks5CmdConnect, rep: rep}
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
 func (u *socks5Upstream) OpenUDP(ctx context.Context) (udpTargetRelay, error) {
+	if until := u.udpUnsupportedUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return nil, socks5ReplyError{cmd: socks5CmdUDPAssociate, rep: socks5RepCmdNotSupported}
+	}
 	ctrlConn, err := u.dialAndAuth(ctx)
 	if err != nil {
 		return nil, err
@@ -237,10 +253,22 @@ func (u *socks5Upstream) OpenUDP(ctx context.Context) (udpTargetRelay, error) {
 		_ = ctrlConn.Close()
 		return nil, err
 	}
-	if rep != socks5RepSuccess || bindPort <= 0 {
+	if rep == socks5RepRulesetNotAllowed || rep == socks5RepCmdNotSupported {
 		_ = ctrlConn.Close()
-		return nil, fmt.Errorf("upstream socks5 udp associate failed (reply=%d, port=%d)", rep, bindPort)
+		if ttl := socks5UDPNegativeCacheTTL; ttl > 0 {
+			u.udpUnsupportedUntil.Store(time.Now().Add(ttl).UnixNano())
+		}
+		return nil, socks5ReplyError{cmd: socks5CmdUDPAssociate, rep: socks5RepCmdNotSupported}
 	}
+	if rep != socks5RepSuccess {
+		_ = ctrlConn.Close()
+		return nil, socks5ReplyError{cmd: socks5CmdUDPAssociate, rep: rep}
+	}
+	if bindPort <= 0 {
+		_ = ctrlConn.Close()
+		return nil, fmt.Errorf("upstream socks5 udp associate returned invalid port %d", bindPort)
+	}
+	u.udpUnsupportedUntil.Store(0)
 	_ = ctrlConn.SetDeadline(time.Time{})
 
 	relayIP := net.ParseIP(bindHost)
