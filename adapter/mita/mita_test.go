@@ -19,6 +19,8 @@ type fakeMitaRunner struct {
 	stopErr        error
 	liveConfigJSON string
 	metricsOutput  string
+	metricsErr     error
+	onStart        func(*fakeMitaRunner)
 	calls          [][]string
 	lastReplaced   map[string]any
 }
@@ -41,6 +43,9 @@ func (f *fakeMitaRunner) Run(_ context.Context, bin string, args ...string) ([]b
 	case cmd == "describe config":
 		return []byte(f.liveConfigJSON), nil, nil
 	case cmd == "get metrics":
+		if f.metricsErr != nil {
+			return nil, nil, f.metricsErr
+		}
 		return []byte(f.metricsOutput), nil, nil
 	case strings.HasPrefix(cmd, "replace config ") && len(args) == 3:
 		b, err := os.ReadFile(args[2])
@@ -58,7 +63,12 @@ func (f *fakeMitaRunner) Run(_ context.Context, bin string, args ...string) ([]b
 			return nil, nil, f.stopErr
 		}
 		return []byte("ok"), nil, nil
-	case cmd == "reload" || cmd == "start":
+	case cmd == "start":
+		if f.onStart != nil {
+			f.onStart(f)
+		}
+		return []byte("ok"), nil, nil
+	case cmd == "reload":
 		return []byte("ok"), nil, nil
 	default:
 		return nil, nil, fmt.Errorf("unexpected command: %s", cmd)
@@ -214,8 +224,8 @@ func TestMitaEgressInjectionTriggersOneTimeRestartThenReload(t *testing.T) {
 		t.Fatal("expected egress block to be injected")
 	}
 	n := len(runner.calls)
-	if strings.Join(runner.calls[n-2], " ") != "stop" || strings.Join(runner.calls[n-1], " ") != "start" {
-		t.Fatalf("expected one-time stop+start for egress change, got %v", runner.calls[n-2:])
+	if n < 3 || strings.Join(runner.calls[n-3], " ") != "stop" || strings.Join(runner.calls[n-2], " ") != "start" || strings.Join(runner.calls[n-1], " ") != "get metrics" {
+		t.Fatalf("expected one-time stop+start+get metrics for egress change, got %v", runner.calls)
 	}
 
 	// Second user change must use zero-downtime reload!
@@ -337,11 +347,11 @@ func TestMitaPollBeforeStopAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := len(runner.calls)
-	if n < 3 || strings.Join(runner.calls[n-3], " ") != "get metrics" || runner.calls[n-2][0] != "stop" || runner.calls[n-1][0] != "start" {
+	if n < 4 || strings.Join(runner.calls[n-4], " ") != "get metrics" || runner.calls[n-3][0] != "stop" || runner.calls[n-2][0] != "start" || strings.Join(runner.calls[n-1], " ") != "get metrics" {
 		t.Fatal(runner.calls)
 	}
-	if len(e.tracker.ExportBaseline()) != 0 || hook.SnapshotDelta()["mieru-in"]["1"][0] != 3 {
-		t.Fatal("lost final sample or stale baseline")
+	if e.tracker.ExportBaseline()["1"][0] != 13 || hook.SnapshotDelta()["mieru-in"]["1"][0] != 3 {
+		t.Fatal("lost final sample or dropped preserved baseline")
 	}
 }
 
@@ -520,5 +530,804 @@ func TestMitaEgressInjectionFailsAndRetriesIfStopErrorsWhileRunning(t *testing.T
 	n := len(runner.calls)
 	if n < 2 || strings.Join(runner.calls[n-2], " ") != "stop" || strings.Join(runner.calls[n-1], " ") != "start" {
 		t.Fatalf("expected retry to run stop+start, got %v", runner.calls)
+	}
+}
+
+func TestMitaEgressRestartPreservesCumulativeMetricsNoDoubleBilling(t *testing.T) {
+	userUUID := "uuid-persist-1"
+	runner := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		metricsOutput:  `{"users": {"` + userUUID + `": {"UploadBytes": 200000, "DownloadBytes": 500000}}}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		InboundTag: "mieru-in",
+		EgressProxy: &core.EgressEndpoint{
+			Host:     "127.0.0.1",
+			Port:     18081,
+			Username: "sh_u",
+			Password: "sh_p",
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	// Genuine pre-stop increment (+1000 up, +2000 down).
+	runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 201000, "DownloadBytes": 502000}}}`
+	u1 := panelapi.User{ID: 101, UUID: userUUID}
+	// Mirror v2_runtime.start(): identities are registered before the engine
+	// apply so the pre-stop sample resolves.
+	if err := userMgr.ApplyEngineByInbound(nil, map[string][]panelapi.User{"mieru-in": {u1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-stop PollStats billed [1000, 2000]; commit it.
+	deltaPre := hook.SnapshotDelta()
+	if got := deltaPre["mieru-in"]["101"]; got != [2]int64{1000, 2000} {
+		t.Fatalf("pre-stop delta = %v, want [1000 2000]", got)
+	}
+	hook.CommitSnapshot(deltaPre)
+
+	// Immediate PollStats after mita stop+start with unchanged cumulative counters
+	// must bill ZERO duplicate bytes.
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if snap := hook.SnapshotDelta(); len(snap) != 0 {
+		t.Fatalf("expected 0 duplicate bytes after egress restart, got %v", snap)
+	}
+
+	// Subsequent genuine post-restart traffic (+500 up, +1500 down) is billed accurately.
+	runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 201500, "DownloadBytes": 503500}}}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deltaPost := hook.SnapshotDelta()
+	if got := deltaPost["mieru-in"]["101"]; got != [2]int64{500, 1500} {
+		t.Fatalf("post-restart delta = %v, want [500 1500]", got)
+	}
+}
+
+func TestMitaEgressRestartHandlesResetCountersNoLostBytes(t *testing.T) {
+	t.Run("reset_to_zero_then_exceeds_old_baseline", func(t *testing.T) {
+		userUUID := "uuid-reset-zero"
+		runner := &fakeMitaRunner{
+			statusOutput:   "proxy status: RUNNING",
+			liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+			metricsOutput:  `{"users": {"` + userUUID + `": {"UploadBytes": 100, "DownloadBytes": 200}}}`,
+			onStart: func(f *fakeMitaRunner) {
+				f.metricsOutput = `{"users": {}}`
+			},
+		}
+		userMgr := core.NewUserManager(0)
+		hook := core.NewTrafficHook(userMgr)
+		engine, err := NewEngineWithRunner(core.AttachOptions{
+			BinaryPath: "mita",
+			InboundTag: "mieru-in",
+			EgressProxy: &core.EgressEndpoint{
+				Host: "127.0.0.1",
+				Port: 18082,
+			},
+		}, hook, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer engine.Close()
+
+		u1 := panelapi.User{ID: 102, UUID: userUUID}
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+			t.Fatal(err)
+		}
+		hook.CommitSnapshot(hook.SnapshotDelta())
+
+		// Post-restart traffic exceeds the old pre-restart [100, 200] baseline;
+		// because ResetOnRestart cleared the wiped key, ALL [150, 250] must be billed.
+		runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 150, "DownloadBytes": 250}}}`
+		if err := engine.PollStats(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := hook.SnapshotDelta()["mieru-in"]["102"]; got != [2]int64{150, 250} {
+			t.Fatalf("post-reset delta = %v, want [150 250]", got)
+		}
+	})
+
+	t.Run("reset_to_smaller_nonzero_values", func(t *testing.T) {
+		userUUID := "uuid-reset-small"
+		runner := &fakeMitaRunner{
+			statusOutput:   "proxy status: RUNNING",
+			liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+			metricsOutput:  `{"users": {"` + userUUID + `": {"UploadBytes": 5000, "DownloadBytes": 9000}}}`,
+			onStart: func(f *fakeMitaRunner) {
+				f.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 50, "DownloadBytes": 80}}}`
+			},
+		}
+		userMgr := core.NewUserManager(0)
+		hook := core.NewTrafficHook(userMgr)
+		engine, err := NewEngineWithRunner(core.AttachOptions{
+			BinaryPath: "mita",
+			InboundTag: "mieru-in",
+			EgressProxy: &core.EgressEndpoint{
+				Host: "127.0.0.1",
+				Port: 18083,
+			},
+		}, hook, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := engine.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer engine.Close()
+
+		u1 := panelapi.User{ID: 103, UUID: userUUID}
+		if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+			t.Fatal(err)
+		}
+		hook.CommitSnapshot(hook.SnapshotDelta())
+
+		if err := engine.PollStats(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if got := hook.SnapshotDelta()["mieru-in"]["103"]; got != [2]int64{50, 80} {
+			t.Fatalf("post-reset smaller delta = %v, want [50 80]", got)
+		}
+	})
+}
+
+func TestMitaEgressRestartPreservesBaselineOnPostStartMetricsError(t *testing.T) {
+	userUUID := "uuid-transient-err"
+	runner := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		metricsOutput:  `{"users": {"` + userUUID + `": {"UploadBytes": 200000, "DownloadBytes": 500000}}}`,
+		onStart: func(f *fakeMitaRunner) {
+			f.metricsErr = fmt.Errorf("transient uds error")
+		},
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		InboundTag: "mieru-in",
+		EgressProxy: &core.EgressEndpoint{
+			Host: "127.0.0.1",
+			Port: 18084,
+		},
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	u1 := panelapi.User{ID: 104, UUID: userUUID}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("ApplyEngine should tolerate post-start metrics error, got: %v", err)
+	}
+	if got := engine.tracker.ExportBaseline()[userUUID]; got != [2]int64{200000, 500000} {
+		t.Fatalf("baseline = %v, want preserved [200000 500000]", got)
+	}
+
+	// Recover from transient error: cumulative counters unchanged -> 0 bytes billed.
+	runner.metricsErr = nil
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if snap := hook.SnapshotDelta(); len(snap) != 0 {
+		t.Fatalf("expected 0 duplicate bytes after transient metrics error, got %v", snap)
+	}
+
+	// Genuine increment (+400 up, +800 down) is billed accurately.
+	runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 200400, "DownloadBytes": 500800}}}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hook.SnapshotDelta()["mieru-in"]["104"]; got != [2]int64{400, 800} {
+		t.Fatalf("post-recovery delta = %v, want [400 800]", got)
+	}
+}
+
+func TestMitaImportTrackerBaselineWithEgressRestartAndPollStats(t *testing.T) {
+	userUUID := "uuid-restart-window"
+	for _, tc := range []struct {
+		name         string
+		statusOutput string
+	}{
+		{name: "proxy_running", statusOutput: "proxy status: RUNNING"},
+		{name: "proxy_idle", statusOutput: `mita server status is "IDLE"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// During shell restart, mita kept running with the same PID/StartTime and
+			// accrued +1200 up / +3400 down on top of the persisted [100000, 250000] baseline.
+			runner := &fakeMitaRunner{
+				statusOutput:   tc.statusOutput,
+				liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+				metricsOutput:  `{"users": {"` + userUUID + `": {"UploadBytes": 101200, "DownloadBytes": 253400}}}`,
+			}
+			userMgr := core.NewUserManager(0)
+			hook := core.NewTrafficHook(userMgr)
+			engine, err := NewEngineWithRunner(core.AttachOptions{
+				BinaryPath: "mita",
+				InboundTag: "mieru-in",
+				EgressProxy: &core.EgressEndpoint{
+					Host: "127.0.0.1",
+					Port: 18085,
+				},
+			}, hook, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			engine.procIDFn = func() (int, uint64) { return 4242, 987654 }
+
+			// Mirror v2_runtime.go start() sequence:
+			// 1. engine.Start() (seeds current metrics & sets needEgressRestart=true)
+			if err := engine.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+
+			// 2. ImportTrackerBaseline with matching PID & StartTime from outbox.json
+			engine.ImportTrackerBaseline(panelapi.TrackerBaseline{
+				PID:       4242,
+				StartTime: 987654,
+				Last: map[string][2]int64{
+					userUUID: {100000, 250000},
+				},
+			})
+
+			// 3. ApplyEngine (pre-populate identities as v2_runtime.go does, then apply)
+			u1 := panelapi.User{ID: 105, UUID: userUUID}
+			if err := userMgr.ApplyEngineByInbound(nil, map[string][]panelapi.User{"mieru-in": {u1}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := userMgr.ApplyEngineByInbound(engine, map[string][]panelapi.User{"mieru-in": {u1}}); err != nil {
+				t.Fatal(err)
+			}
+
+			// 4. Initial post-start PollStats (v2_runtime.go:745)
+			if err := engine.PollStats(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+
+			// Only the [1200, 3400] accrued during restart is billed; lifetime [100000, 250000] is NOT double-billed!
+			delta1 := hook.SnapshotDelta()
+			if got := delta1["mieru-in"]["105"]; got != [2]int64{1200, 3400} {
+				t.Fatalf("delta1 = %v, want [1200 3400]", got)
+			}
+			hook.CommitSnapshot(delta1)
+
+			// 5. Subsequent poll with unchanged counters -> 0 bytes; then +300/+600 -> [300, 600].
+			if err := engine.PollStats(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if snap := hook.SnapshotDelta(); len(snap) != 0 {
+				t.Fatalf("expected 0 delta on idle poll, got %v", snap)
+			}
+			runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 101500, "DownloadBytes": 254000}}}`
+			if err := engine.PollStats(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := hook.SnapshotDelta()["mieru-in"]["105"]; got != [2]int64{300, 600} {
+				t.Fatalf("delta2 = %v, want [300 600]", got)
+			}
+		})
+	}
+}
+
+func TestMarshalMitaConfigIRBase64TrafficPatternAndCoreOverrideMerge(t *testing.T) {
+	cfg := panelapi.NodeConfig{
+		Protocol:       "mieru",
+		ListenIP:       "0.0.0.0",
+		ServerPort:     10101,
+		TrafficPattern: "MgIIAg==",
+		PortBindings: []panelapi.MieruPortBinding{
+			{PortRange: "10101-10108", Protocol: "TCP"},
+		},
+		MTU: 1400,
+		CoreOverride: map[string]any{
+			"dns": map[string]any{"dualStack": "PREFER_IPv4"},
+			"trafficPattern": map[string]any{
+				"padding": map[string]any{
+					"maxMiddlePaddingLen": 0,
+					"maxEndPaddingLen":    0,
+				},
+			},
+		},
+	}
+	ir, err := core.BuildSingleNodeIR(cfg, core.XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "mita.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := NewDriver().MarshalConfig(ir)
+	if err != nil {
+		t.Fatalf("MarshalConfig: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	tp, _ := m["trafficPattern"].(map[string]any)
+	le, _ := tp["lowEntropy"].(map[string]any)
+	pad, _ := tp["padding"].(map[string]any)
+	dns, _ := m["dns"].(map[string]any)
+	if le["mode"] != "LOW_ENTROPY_MODE_40" {
+		t.Fatalf("expected lowEntropy.mode=LOW_ENTROPY_MODE_40, got %#v", tp)
+	}
+	if pad["maxMiddlePaddingLen"] != float64(0) || pad["maxEndPaddingLen"] != float64(0) {
+		t.Fatalf("expected core_override padding merged with base64 traffic_pattern, got %#v", tp)
+	}
+	if dns["dualStack"] != "PREFER_IPv4" {
+		t.Fatalf("expected dns dualStack preserved, got %#v", dns)
+	}
+
+	// Invalid Base64 traffic_pattern must fail closed instead of silently dropping.
+	cfg.TrafficPattern = "not-base64!!!"
+	irBad, err := core.BuildSingleNodeIR(cfg, core.XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "mita-bad.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDriver().MarshalConfig(irBad); err == nil {
+		t.Fatal("expected MarshalConfig to reject invalid base64 traffic_pattern")
+	}
+
+	// Post-DeepMerge semantic violation (Base64 nonce.minLen=8 + core_override nonce.maxLen=4) must fail closed.
+	cfgMergeBad := cfg
+	cfgMergeBad.TrafficPattern = "IgIYCA=="
+	cfgMergeBad.CoreOverride = map[string]any{
+		"trafficPattern": map[string]any{
+			"nonce": map[string]any{"maxLen": 4},
+		},
+	}
+	irMergeBad, err := core.BuildSingleNodeIR(cfgMergeBad, core.XboardGenerateOptions{Out: filepath.Join(t.TempDir(), "mita-merge-bad.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDriver().MarshalConfig(irMergeBad); err == nil {
+		t.Fatal("expected MarshalConfig to reject invalid post-DeepMerge trafficPattern (minLen > maxLen)")
+	}
+}
+
+func TestMitaConfigFileTrafficPatternChangeForcesRestartWithoutEgress(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.generated.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+		"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+		"users": []
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeMitaRunner{
+		statusOutput: "proxy status: RUNNING",
+		liveConfigJSON: `{
+			"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+			"users": [{"name": "old", "password": "old"}]
+		}`,
+		metricsOutput: `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	u1 := panelapi.User{ID: 1, UUID: "uuid-1"}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1}); err != nil {
+		t.Fatalf("ApplyEngine first sync: %v", err)
+	}
+	n := len(runner.calls)
+	if n < 3 || strings.Join(runner.calls[n-3], " ") != "stop" || strings.Join(runner.calls[n-2], " ") != "start" || strings.Join(runner.calls[n-1], " ") != "get metrics" {
+		t.Fatalf("expected stop+start when trafficPattern differs from live config, got %v", runner.calls)
+	}
+
+	// Subsequent user-only sync still uses zero-downtime reload.
+	u2 := panelapi.User{ID: 2, UUID: "uuid-2"}
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{u1, u2}); err != nil {
+		t.Fatalf("ApplyEngine second sync: %v", err)
+	}
+	if got := strings.Join(runner.calls[len(runner.calls)-1], " "); got != "reload" {
+		t.Fatalf("expected reload on subsequent user-only sync, got %q", got)
+	}
+}
+
+func TestMitaConfigFileMatchingLiveConfigUsesReloadWithoutEgress(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.generated.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+		"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+		"users": []
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeMitaRunner{
+		statusOutput: "proxy status: RUNNING",
+		liveConfigJSON: `{
+			"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+			"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+			"users": [{"name": "old", "password": "old"}]
+		}`,
+		metricsOutput: `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("ApplyEngine: %v", err)
+	}
+	if got := strings.Join(runner.calls[len(runner.calls)-1], " "); got != "reload" {
+		t.Fatalf("expected reload when non-user config matches live mita, got %v", runner.calls)
+	}
+}
+
+func TestMitaPendingRestartSurvivesCrashAfterReplaceConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.generated.json")
+	cfgB := `{
+		"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+		"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+		"users": []
+	}`
+	if err := os.WriteFile(cfgPath, []byte(cfgB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Engine 1: live disk config is A (no trafficPattern), stop fails AFTER replace config wrote B to disk.
+	runner1 := &fakeMitaRunner{
+		statusOutput: "proxy status: RUNNING",
+		liveConfigJSON: `{
+			"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+			"users": [{"name": "old", "password": "old"}]
+		}`,
+		stopErr:       fmt.Errorf("transient stop failure"),
+		metricsOutput: `{}`,
+	}
+	userMgr1 := core.NewUserManager(0)
+	engine1, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, core.NewTrafficHook(userMgr1), runner1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := userMgr1.ApplyEngine(engine1, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err == nil {
+		t.Fatal("expected error when stop fails after replace config")
+	}
+
+	// Engine 2 (simulating process restart): `mita describe config` now returns B from disk,
+	// even though in-memory mita proxy is still running A! Pending marker MUST force stop+start.
+	runner2 := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: cfgB,
+		metricsOutput:  `{}`,
+	}
+	userMgr2 := core.NewUserManager(0)
+	engine2, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, core.NewTrafficHook(userMgr2), runner2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine2.Close()
+	if err := userMgr2.ApplyEngine(engine2, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("Engine 2 ApplyEngine: %v", err)
+	}
+	n := len(runner2.calls)
+	if n < 3 || strings.Join(runner2.calls[n-3], " ") != "stop" || strings.Join(runner2.calls[n-2], " ") != "start" {
+		t.Fatalf("expected Engine 2 to complete stop+start due to pending restart marker, got %v", runner2.calls)
+	}
+
+	// Engine 3 (after clean restart): pending marker is cleared and disk matches -> zero-downtime reload.
+	runner3 := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: cfgB,
+		metricsOutput:  `{}`,
+	}
+	userMgr3 := core.NewUserManager(0)
+	engine3, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, core.NewTrafficHook(userMgr3), runner3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine3.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine3.Close()
+	if err := userMgr3.ApplyEngine(engine3, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("Engine 3 ApplyEngine: %v", err)
+	}
+	if got := strings.Join(runner3.calls[len(runner3.calls)-1], " "); got != "reload" {
+		t.Fatalf("expected Engine 3 to use reload once pending marker cleared, got %v", runner3.calls)
+	}
+}
+
+func TestMitaConfigFileIdleRaceForcesRestartWithoutEgress(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.generated.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+		"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+		"users": []
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeMitaRunner{
+		statusOutput:  `mita server status is "IDLE"`,
+		metricsOutput: `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, core.NewTrafficHook(userMgr), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	// Simulate mita auto-starting in background with stale on-disk config before first sync.
+	runner.statusOutput = `mita server status is "RUNNING"`
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("ApplyEngine: %v", err)
+	}
+	n := len(runner.calls)
+	if n < 3 || strings.Join(runner.calls[n-3], " ") != "stop" || strings.Join(runner.calls[n-2], " ") != "start" {
+		t.Fatalf("expected stop+start even without egress when Start observed IDLE, got %v", runner.calls)
+	}
+}
+
+func TestMitaImportTrackerBaselineDaemonPIDChangeDoesNotDoubleBillRestoredMetrics(t *testing.T) {
+	userUUID := "uuid-metrics-pb"
+	runner := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		// New mita daemon PID restored 100000/250000 lifetime bytes from metrics.pb.
+		metricsOutput: `{"users": {"` + userUUID + `": {"UploadBytes": 100000, "DownloadBytes": 250000}}}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		InboundTag: "mieru-in",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Different PID/StartTime than outbox baseline below.
+	engine.procIDFn = func() (int, uint64) { return 9001, 555555 }
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	engine.ImportTrackerBaseline(panelapi.TrackerBaseline{
+		PID:       4242,
+		StartTime: 111111,
+		Last:      map[string][2]int64{userUUID: {100000, 250000}},
+	})
+
+	u1 := panelapi.User{ID: 106, UUID: userUUID}
+	if err := userMgr.ApplyEngineByInbound(engine, map[string][]panelapi.User{"mieru-in": {u1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if snap := hook.SnapshotDelta(); len(snap) != 0 {
+		t.Fatalf("expected 0 duplicate bytes when new daemon restored metrics.pb, got %v", snap)
+	}
+	runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 100700, "DownloadBytes": 251300}}}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hook.SnapshotDelta()["mieru-in"]["106"]; got != [2]int64{700, 1300} {
+		t.Fatalf("subsequent delta = %v, want [700 1300]", got)
+	}
+}
+
+func TestMitaPendingRestartMarkerFailureAbortsBeforeReplaceConfig(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.generated.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+		"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+		"users": []
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Create a directory at the marker path so os.WriteFile fails deterministically across OSes.
+	if err := os.Mkdir(cfgPath+".mita-restart-pending", 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}], "users": []}`,
+		metricsOutput:  `{}`,
+	}
+	userMgr := core.NewUserManager(0)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}, core.NewTrafficHook(userMgr), runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	if err := userMgr.ApplyEngine(engine, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err == nil {
+		t.Fatal("expected error when pending restart marker cannot be persisted")
+	}
+	if runner.lastReplaced != nil {
+		t.Fatalf("replace config must not be invoked when marker persistence fails, calls=%v", runner.calls)
+	}
+}
+
+func TestMitaInitialStartMetricsErrorDefersSeedToFirstPollNoDoubleBill(t *testing.T) {
+	userUUID := "uuid-deferred-seed"
+	runner := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		metricsErr:     fmt.Errorf("transient uds error during Start"),
+		metricsOutput:  `{"users": {"` + userUUID + `": {"UploadBytes": 100000, "DownloadBytes": 250000}}}`,
+	}
+	userMgr := core.NewUserManager(0)
+	hook := core.NewTrafficHook(userMgr)
+	engine, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath: "mita",
+		InboundTag: "mieru-in",
+	}, hook, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.procIDFn = func() (int, uint64) { return 9002, 777777 }
+	if err := engine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	// Different daemon PID than stored baseline -> cannot import old baseline.
+	engine.ImportTrackerBaseline(panelapi.TrackerBaseline{
+		PID:       4242,
+		StartTime: 111111,
+		Last:      map[string][2]int64{userUUID: {100000, 250000}},
+	})
+	u1 := panelapi.User{ID: 107, UUID: userUUID}
+	if err := userMgr.ApplyEngineByInbound(engine, map[string][]panelapi.User{"mieru-in": {u1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Metrics endpoint recovers: first PollStats must Seed (0 duplicate bytes billed).
+	runner.metricsErr = nil
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if snap := hook.SnapshotDelta(); len(snap) != 0 {
+		t.Fatalf("expected first PollStats after failed Start seed to bill 0 duplicate bytes, got %v", snap)
+	}
+
+	// Next PollStats bills only the genuine delta.
+	runner.metricsOutput = `{"users": {"` + userUUID + `": {"UploadBytes": 100400, "DownloadBytes": 250900}}}`
+	if err := engine.PollStats(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := hook.SnapshotDelta()["mieru-in"]["107"]; got != [2]int64{400, 900} {
+		t.Fatalf("delta after deferred seed = %v, want [400 900]", got)
+	}
+}
+
+func TestMitaPureAttachEgressCrashAfterReplaceRecoversPendingRestart(t *testing.T) {
+	// Isolate pure-attach marker inside temp dir via MITA_CONFIG_FILE (ConfigPath is empty).
+	t.Setenv("MITA_CONFIG_FILE", filepath.Join(t.TempDir(), "mita.conf.pb"))
+	ep := &core.EgressEndpoint{
+		Host:            "127.0.0.1",
+		Port:            23456,
+		Username:        "sh_u",
+		Password:        "sh_p",
+		UserPassthrough: true,
+	}
+
+	// Engine 1 (pure attach, no -config): live disk has no egress; replace succeeds, then stop fails.
+	runner1 := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"port": 20000, "protocol": "TCP"}], "users": []}`,
+		stopErr:        fmt.Errorf("transient stop failure"),
+		metricsOutput:  `{}`,
+	}
+	userMgr1 := core.NewUserManager(0)
+	engine1, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath:  "mita",
+		EgressProxy: ep,
+	}, core.NewTrafficHook(userMgr1), runner1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine1.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := userMgr1.ApplyEngine(engine1, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err == nil {
+		t.Fatal("expected error when stop fails after replace config")
+	}
+	diskAfterReplace, err := json.Marshal(runner1.lastReplaced)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Engine 2 (simulating restart in pure attach mode): disk ALREADY contains the injected egress,
+	// so injectEgressProxy returns false; pending marker MUST still force stop+start.
+	runner2 := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: string(diskAfterReplace),
+		metricsOutput:  `{}`,
+	}
+	userMgr2 := core.NewUserManager(0)
+	engine2, err := NewEngineWithRunner(core.AttachOptions{
+		BinaryPath:  "mita",
+		EgressProxy: ep,
+	}, core.NewTrafficHook(userMgr2), runner2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer engine2.Close()
+	if err := userMgr2.ApplyEngine(engine2, []panelapi.User{{ID: 1, UUID: "uuid-1"}}); err != nil {
+		t.Fatalf("Engine 2 ApplyEngine: %v", err)
+	}
+	n := len(runner2.calls)
+	if n < 2 || strings.Join(runner2.calls[n-2], " ") != "stop" || strings.Join(runner2.calls[n-1], " ") != "start" {
+		t.Fatalf("expected Engine 2 in pure attach mode to complete stop+start via pending marker, got %v", runner2.calls)
 	}
 }

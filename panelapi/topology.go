@@ -26,36 +26,37 @@ type NodeSpec struct {
 }
 
 type OutboundSpec struct {
-	ID            int64              `json:"id,omitempty"`
-	Type          string             `json:"type"`
-	Server        string             `json:"server,omitempty"`
-	ServerPort    int                `json:"server_port,omitempty"`
-	Username      string             `json:"username,omitempty"`
-	Method        string             `json:"method,omitempty"`
-	Password      string             `json:"password,omitempty"`
-	Plugin        string             `json:"plugin,omitempty"`
-	PluginOpts    string             `json:"plugin_opts,omitempty"`
-	UUID          string             `json:"uuid,omitempty"`
-	Flow          string             `json:"flow,omitempty"`
-	Network       string             `json:"network,omitempty"`
-	Security      string             `json:"security,omitempty"`
-	ServerName    string             `json:"server_name,omitempty"`
-	AllowInsecure bool               `json:"allow_insecure,omitempty"`
-	ALPN          []string           `json:"alpn,omitempty"`
-	Fingerprint   string             `json:"fingerprint,omitempty"`
-	PublicKey     string             `json:"public_key,omitempty"`
-	ShortID       string             `json:"short_id,omitempty"`
-	Path          string             `json:"path,omitempty"`
-	Host          string             `json:"host,omitempty"`
-	ServiceName   string             `json:"service_name,omitempty"`
-	UpMbps        int                `json:"up_mbps,omitempty"`
-	DownMbps      int                `json:"down_mbps,omitempty"`
-	Obfs          string             `json:"obfs,omitempty"`
-	ObfsPassword  string             `json:"obfs_password,omitempty"`
-	Cipher        string             `json:"cipher,omitempty"`
-	PortBindings  []MieruPortBinding `json:"port_bindings,omitempty"`
-	MTU           int                `json:"mtu,omitempty"`
-	Multiplex     string             `json:"multiplex,omitempty"`
+	ID             int64              `json:"id,omitempty"`
+	Type           string             `json:"type"`
+	Server         string             `json:"server,omitempty"`
+	ServerPort     int                `json:"server_port,omitempty"`
+	Username       string             `json:"username,omitempty"`
+	Method         string             `json:"method,omitempty"`
+	Password       string             `json:"password,omitempty"`
+	Plugin         string             `json:"plugin,omitempty"`
+	PluginOpts     string             `json:"plugin_opts,omitempty"`
+	UUID           string             `json:"uuid,omitempty"`
+	Flow           string             `json:"flow,omitempty"`
+	Network        string             `json:"network,omitempty"`
+	Security       string             `json:"security,omitempty"`
+	ServerName     string             `json:"server_name,omitempty"`
+	AllowInsecure  bool               `json:"allow_insecure,omitempty"`
+	ALPN           []string           `json:"alpn,omitempty"`
+	Fingerprint    string             `json:"fingerprint,omitempty"`
+	PublicKey      string             `json:"public_key,omitempty"`
+	ShortID        string             `json:"short_id,omitempty"`
+	Path           string             `json:"path,omitempty"`
+	Host           string             `json:"host,omitempty"`
+	ServiceName    string             `json:"service_name,omitempty"`
+	UpMbps         int                `json:"up_mbps,omitempty"`
+	DownMbps       int                `json:"down_mbps,omitempty"`
+	Obfs           string             `json:"obfs,omitempty"`
+	ObfsPassword   string             `json:"obfs_password,omitempty"`
+	Cipher         string             `json:"cipher,omitempty"`
+	PortBindings   []MieruPortBinding `json:"port_bindings,omitempty"`
+	MTU            int                `json:"mtu,omitempty"`
+	Multiplex      string             `json:"multiplex,omitempty"`
+	TrafficPattern string             `json:"traffic_pattern,omitempty"`
 }
 
 func LoadTopology(path string) (Topology, error) {

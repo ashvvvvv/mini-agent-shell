@@ -2,12 +2,14 @@ package mita
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
-
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -78,13 +80,15 @@ type Engine struct {
 	hook       *core.TrafficHook
 	runner     Runner
 	tracker    *MetricsTracker
+	procIDFn   func() (int, uint64)
 
-	mu                sync.Mutex
-	baseConfig        map[string]any
-	synced            bool
-	proxyRunning      bool
-	needEgressRestart bool
-	managedCmd        *exec.Cmd
+	mu             sync.Mutex
+	baseConfig     map[string]any
+	synced         bool
+	baselineSeeded bool
+	proxyRunning   bool
+	needRestart    bool
+	managedCmd     *exec.Cmd
 }
 
 var _ core.Engine = (*Engine)(nil)
@@ -160,6 +164,7 @@ func (e *Engine) Start() error {
 	// 2. Load base config from -config file, OR adopt the running mita's live
 	//    config via `mita describe config` (pure Attach Mode).
 	var baseCfg map[string]any
+	loadedFromFile := false
 	if e.opts.ConfigPath != "" {
 		if data, err := os.ReadFile(e.opts.ConfigPath); err == nil {
 			cfg, err := parseConfigObject(data)
@@ -167,6 +172,7 @@ func (e *Engine) Start() error {
 				return fmt.Errorf("parse base config %q: %w", e.opts.ConfigPath, err)
 			}
 			baseCfg = cfg
+			loadedFromFile = true
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("read base config %q: %w", e.opts.ConfigPath, err)
 		}
@@ -186,12 +192,39 @@ func (e *Engine) Start() error {
 	// 3. Inject optional local SOCKS5 egress rate-limiting proxy.
 	if e.opts.EgressProxy != nil {
 		if injectEgressProxy(baseCfg, e.opts.EgressProxy) {
-			// Official mita's `mita reload` updates users/listeners but not egress,
-			// and `mita start` can no-op or fail if mita auto-started from the stale
-			// on-disk mita.conf.pb after `Start()` transiently observed IDLE/STOPPED.
-			// Schedule a one-time stop+start on the first config sync unconditionally
-			// whenever egress changed so mita never stays bound to an old egress port.
-			e.needEgressRestart = true
+			// Official mita's `mita reload` updates users/listeners but not egress
+			// or trafficPattern, and `mita start` can no-op or fail if mita
+			// auto-started from the stale on-disk mita.conf.pb after `Start()`
+			// transiently observed IDLE/STOPPED. Schedule a one-time stop+start on
+			// the first config sync whenever egress changed so mita never stays
+			// bound to an old egress port.
+			e.needRestart = true
+		}
+	}
+	// Official mita's `mita reload` ignores non-user changes such as
+	// trafficPattern, mtu, or dns, and `mita describe config` reads persisted
+	// disk state rather than the running proxy's memory.
+	// Always honor an unfinished pending-restart marker (both -config and pure
+	// attach modes, e.g. crash between `replace config` and `stop+start`).
+	if !e.needRestart && e.hasPendingRestartMarker() {
+		e.needRestart = true
+	}
+	// When attaching with an explicit -config file without an egress change or
+	// pending marker that already schedules a restart:
+	//  - if the proxy was observed IDLE (auto-start race), force stop+start;
+	//  - otherwise compare against `mita describe config` and force stop+start on diff.
+	if loadedFromFile && !e.needRestart {
+		if !e.proxyRunning {
+			e.needRestart = true
+		} else {
+			rawLive, _, err := e.runner.Run(ctx, e.bin, "describe", "config")
+			if err != nil {
+				e.needRestart = true
+			} else if liveCfg, err := parseConfigObject(rawLive); err != nil {
+				e.needRestart = true
+			} else if !equalMitaNonUserConfig(liveCfg, baseCfg) {
+				e.needRestart = true
+			}
 		}
 	}
 	e.baseConfig = baseCfg
@@ -204,6 +237,7 @@ func (e *Engine) Start() error {
 		if rawMetrics, _, err := e.runner.Run(ctx, e.bin, "get", "metrics"); err == nil {
 			if initial, err := ParseMetricsJSON(rawMetrics); err == nil {
 				e.tracker.Seed(initial)
+				e.baselineSeeded = true
 			}
 		}
 	}
@@ -252,7 +286,7 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.synced && len(removed) == 0 && len(added) == 0 && !e.needEgressRestart {
+	if e.synced && len(removed) == 0 && len(added) == 0 && !e.needRestart {
 		return nil
 	}
 	if e.baseConfig == nil {
@@ -280,13 +314,23 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 	}
 	defer os.Remove(tmpPath)
 
+	if e.needRestart {
+		// Persist a pending-restart marker BEFORE `mita replace config` overwrites
+		// on-disk mita.conf.pb, so a crash or error before `mita stop && mita start`
+		// cannot fool the next process's `mita describe config` check into skipping
+		// the required restart. Abort before replace if the marker cannot be persisted.
+		if err := e.markPendingRestart(); err != nil {
+			return fmt.Errorf("persist mita pending restart marker: %w", err)
+		}
+	}
+
 	if _, _, err := e.runner.Run(ctx, e.bin, "replace", "config", tmpPath); err != nil {
 		return fmt.Errorf("apply mita config: %w", err)
 	}
 
-	if e.needEgressRestart {
+	if e.needRestart {
 		if e.proxyRunning {
-			if err := e.PollStats(ctx); err != nil {
+			if err := e.pollStatsLocked(ctx); err != nil {
 				return fmt.Errorf("sample before mita stop: %w", err)
 			}
 		}
@@ -299,12 +343,22 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 			}
 		}
 		if _, _, err := e.runner.Run(ctx, e.bin, "start"); err != nil {
-			return fmt.Errorf("restart mita proxy for egress change: %w", err)
+			return fmt.Errorf("restart mita proxy: %w", err)
 		}
+		e.clearPendingRestart()
 		if e.opts.EgressProxy == nil || !e.opts.EgressProxy.UserPassthrough {
-			e.tracker.Reset()
+			if rawMetrics, _, err := e.runner.Run(ctx, e.bin, "get", "metrics"); err == nil {
+				if current, err := ParseMetricsJSON(rawMetrics); err == nil {
+					if e.baselineSeeded {
+						e.tracker.ResetOnRestart(current)
+					} else {
+						e.tracker.Seed(current)
+						e.baselineSeeded = true
+					}
+				}
+			}
 		}
-		e.needEgressRestart = false
+		e.needRestart = false
 		e.proxyRunning = true
 	} else if e.proxyRunning {
 		if _, _, err := e.runner.Run(ctx, e.bin, "reload"); err != nil {
@@ -332,6 +386,12 @@ func (e *Engine) ApplyUsersByInboundContext(ctx context.Context, usersByInbound 
 // In egress user-passthrough mode, per-UUID bytes are accounted directly in
 // egress/socks5, so PollStats is a no-op to prevent double-counting.
 func (e *Engine) PollStats(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pollStatsLocked(ctx)
+}
+
+func (e *Engine) pollStatsLocked(ctx context.Context) error {
 	if e.opts.EgressProxy != nil && e.opts.EgressProxy.UserPassthrough {
 		return nil
 	}
@@ -342,6 +402,11 @@ func (e *Engine) PollStats(ctx context.Context) error {
 	parsed, err := ParseMetricsJSON(raw)
 	if err != nil {
 		return err
+	}
+	if !e.baselineSeeded {
+		e.tracker.Seed(parsed)
+		e.baselineSeeded = true
+		return nil
 	}
 	e.tracker.Apply(parsed, e.hook, e.inboundTag)
 	return nil
@@ -406,6 +471,9 @@ func writeTempConfig(data []byte) (string, error) {
 }
 
 func (e *Engine) processIdentity() (int, uint64) {
+	if e.procIDFn != nil {
+		return e.procIDFn()
+	}
 	pid := e.ManagedPID()
 	if pid > 0 && len(e.opts.ManagedArgs) > 0 {
 		return core.ProcessIdentity(pid)
@@ -419,7 +487,52 @@ func (e *Engine) ExportTrackerBaseline() (panelapi.TrackerBaseline, bool) {
 	}
 	return e.tracker.Baseline(e.processIdentity())
 }
+func (e *Engine) pendingRestartMarkerPath() string {
+	if p := strings.TrimSpace(e.opts.ConfigPath); p != "" {
+		return p + ".mita-restart-pending"
+	}
+	if p := strings.TrimSpace(os.Getenv("MITA_CONFIG_FILE")); p != "" {
+		return p + ".mita-restart-pending"
+	}
+	sum := sha256.Sum256([]byte(e.bin + "\x00" + e.inboundTag + "\x00" + strings.TrimSpace(os.Getenv("MITA_UDS_PATH"))))
+	return filepath.Join(os.TempDir(), "mini-agent-shell-mita-"+hex.EncodeToString(sum[:8])+".restart-pending")
+}
+
+func (e *Engine) hasPendingRestartMarker() bool {
+	p := e.pendingRestartMarkerPath()
+	if p == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func (e *Engine) markPendingRestart() error {
+	p := e.pendingRestartMarkerPath()
+	if p == "" {
+		return nil
+	}
+	return os.WriteFile(p, []byte("1\n"), 0o600)
+}
+
+func (e *Engine) clearPendingRestart() {
+	if p := e.pendingRestartMarkerPath(); p != "" {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			log.Printf("clear mita pending restart marker: %v", err)
+		}
+	}
+}
+
 func (e *Engine) ImportTrackerBaseline(b panelapi.TrackerBaseline) {
 	pid, start := e.processIdentity()
-	e.tracker.Restore(b, pid, start)
+	if pid > 0 && start != 0 && pid == b.PID && start == b.StartTime {
+		e.mu.Lock()
+		e.tracker.ImportBaseline(b.Last)
+		e.baselineSeeded = true
+		e.mu.Unlock()
+	}
+	// When mita daemon PID/StartTime changed, preserve the baseline seeded in
+	// Start() (or defer seeding to the first successful PollStats if Start()
+	// failed to sample metrics) so restored metrics.pb counters are never
+	// double-billed.
 }

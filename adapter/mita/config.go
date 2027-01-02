@@ -79,9 +79,12 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 	if len(adv) > 0 {
 		root["advancedSettings"] = adv
 	}
-	if tp := strings.TrimSpace(mieruIn.Mieru.TrafficPattern); tp != "" && strings.HasPrefix(tp, "{") {
-		var tpObj any
-		if err := json.Unmarshal([]byte(tp), &tpObj); err == nil {
+	if tp := strings.TrimSpace(mieruIn.Mieru.TrafficPattern); tp != "" {
+		tpObj, err := core.ParseMieruTrafficPattern(tp)
+		if err != nil {
+			return nil, fmt.Errorf("invalid mieru traffic_pattern: %w", err)
+		}
+		if len(tpObj) > 0 {
 			root["trafficPattern"] = tpObj
 		}
 	}
@@ -98,6 +101,15 @@ func MarshalConfigIR(ir core.ConfigIR) ([]byte, error) {
 			root["listenIPAddress"] = listen
 		} else {
 			delete(root, "listenIPAddress")
+		}
+	}
+	if rawTP, ok := root["trafficPattern"]; ok && rawTP != nil {
+		tpMap, ok := rawTP.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("invalid mieru trafficPattern: must be JSON object")
+		}
+		if err := core.ValidateMieruTrafficPatternObject(tpMap); err != nil {
+			return nil, fmt.Errorf("invalid merged mieru trafficPattern: %w", err)
 		}
 	}
 
@@ -168,6 +180,31 @@ func cloneConfigMap(src map[string]any) (map[string]any, error) {
 		return nil, err
 	}
 	return dst, nil
+}
+
+// equalMitaNonUserConfig compares two mita server configs ignoring the mutable
+// `users` slice so changes to non-hot-reloadable fields (e.g. trafficPattern,
+// mtu, advancedSettings, dns, egress) trigger a stop+start instead of reload.
+func equalMitaNonUserConfig(a, b map[string]any) bool {
+	norm := func(src map[string]any) any {
+		cp := make(map[string]any, len(src))
+		for k, v := range src {
+			if k == "users" {
+				continue
+			}
+			cp[k] = v
+		}
+		raw, err := json.Marshal(cp)
+		if err != nil {
+			return nil
+		}
+		var out any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil
+		}
+		return out
+	}
+	return reflect.DeepEqual(norm(a), norm(b))
 }
 
 // injectEgressProxy configures official `mita` to route all outbound traffic

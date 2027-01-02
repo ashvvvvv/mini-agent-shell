@@ -39,7 +39,7 @@ func companionTopology() panelapi.SyncResponse {
 		"at":     {Type: "anytls", ID: 25, Server: "192.0.2.6", ServerPort: 443, Password: "pw", AllowInsecure: true},
 		"vm":     {Type: "vmess", ID: 26, Server: "192.0.2.7", ServerPort: 443, UUID: uuid, Cipher: "aes-128-gcm", Security: "tls", Network: "ws", Host: "web.example.org", Path: "/abc"},
 		"tuic":   {Type: "tuic", ID: 27, Server: "192.0.2.8", ServerPort: 443, UUID: uuid, Password: "pw"},
-		"client": {Type: "mieru", ID: 28, Server: "192.0.2.9", Username: "user", Password: "pw", MTU: 1350, Multiplex: "low", PortBindings: []panelapi.MieruPortBinding{{PortRange: "9100-9102", Protocol: "udp"}, {Port: 9010, Protocol: "TCP"}}},
+		"client": {Type: "mieru", ID: 28, Server: "192.0.2.9", Username: "user", Password: "pw", MTU: 1350, Multiplex: "low", TrafficPattern: "MgIIAg==", PortBindings: []panelapi.MieruPortBinding{{PortRange: "9100-9102", Protocol: "udp"}, {Port: 9010, Protocol: "TCP"}}},
 		"unused": {Type: "mieru", ServerPort: 9001},
 	}
 	v.Nodes[0].OutboundRef = "main"
@@ -112,12 +112,24 @@ func TestCompanionMux(t *testing.T) {
 		server := profile["servers"].([]object)[0]
 		bindings := server["portBindings"].([]object)
 		if ref == "client" {
-			if profile["profileName"] != ref || profile["user"].(object)["name"] != "user" || profile["mtu"] != 1350 || profile["multiplexing"].(object)["level"] != "MULTIPLEXING_LOW" || server["ipAddress"] != "192.0.2.9" || bindings[0]["portRange"] != "9100-9102" || bindings[0]["protocol"] != "UDP" {
+			tp, _ := profile["trafficPattern"].(map[string]any)
+			le, _ := tp["lowEntropy"].(map[string]any)
+			if profile["profileName"] != ref || profile["user"].(object)["name"] != "user" || profile["mtu"] != 1350 || profile["multiplexing"].(object)["level"] != "MULTIPLEXING_LOW" || le["mode"] != "LOW_ENTROPY_MODE_40" || server["ipAddress"] != "192.0.2.9" || bindings[0]["portRange"] != "9100-9102" || bindings[0]["protocol"] != "UDP" {
 				t.Fatal(profile)
 			}
-		} else if server["domainName"] != "example.org" || bindings[0]["port"] != 7001 {
+		} else if server["domainName"] != "example.org" || bindings[0]["port"] != 7001 || profile["trafficPattern"] != nil {
 			t.Fatal(server)
 		}
+	}
+
+	// Invalid mieru outbound traffic_pattern must fail closed during prepare.
+	bad := companionTopology()
+	ob := bad.Outbounds["client"]
+	ob.TrafficPattern = "not-valid-base64!!!"
+	bad.Outbounds["client"] = ob
+	var badPlan routingPlan
+	if err := badPlan.prepare(bad); err == nil {
+		t.Fatal("expected prepare to reject invalid mieru outbound traffic_pattern")
 	}
 }
 

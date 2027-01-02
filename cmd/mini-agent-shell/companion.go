@@ -101,7 +101,11 @@ func (p *routingPlan) prepare(v panelapi.SyncResponse) error {
 				password := rand.Text()
 				if kind == "mieru" {
 					child.name = "mieru-" + url.QueryEscape(ref)
-					child.config = mieruConfig(ref, password, child.port, o)
+					cfg, err := mieruConfig(ref, password, child.port, o)
+					if err != nil {
+						return fmt.Errorf("mieru outbound %q: %w", ref, err)
+					}
+					child.config = cfg
 				} else {
 					box = child
 					users = append(users, object{"username": ref, "password": password})
@@ -190,7 +194,7 @@ func singboxOutbound(ref, kind string, o panelapi.OutboundSpec) object {
 	return out
 }
 
-func mieruConfig(ref, password string, port int, o panelapi.OutboundSpec) object {
+func mieruConfig(ref, password string, port int, o panelapi.OutboundSpec) (object, error) {
 	if len(o.PortBindings) == 0 {
 		o.PortBindings = []panelapi.MieruPortBinding{{Port: o.ServerPort, Protocol: "TCP"}}
 	}
@@ -214,8 +218,17 @@ func mieruConfig(ref, password string, port int, o panelapi.OutboundSpec) object
 	profile := object{"profileName": ref, "user": object{"name": o.Username, "password": o.Password},
 		"servers": []object{{key: o.Server, "portBindings": bindings}}, "mtu": cmp.Or(o.MTU, 1400),
 		"multiplexing": object{"level": "MULTIPLEXING_" + cmp.Or(level, "DEFAULT")}}
+	if tp := strings.TrimSpace(o.TrafficPattern); tp != "" {
+		tpObj, err := core.ParseMieruTrafficPattern(tp)
+		if err != nil {
+			return nil, fmt.Errorf("invalid traffic_pattern: %w", err)
+		}
+		if len(tpObj) > 0 {
+			profile["trafficPattern"] = tpObj
+		}
+	}
 	return object{"activeProfile": ref, "profiles": []object{profile}, "rpcPort": 0, "socks5Port": port,
-		"socks5ListenLAN": false, "socks5Authentication": []object{{"user": ref, "password": password}}}
+		"socks5ListenLAN": false, "socks5Authentication": []object{{"user": ref, "password": password}}}, nil
 }
 
 func checkSingbox(ctx context.Context, bin, dir string, data []byte) error {

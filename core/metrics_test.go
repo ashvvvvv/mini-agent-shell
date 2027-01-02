@@ -22,3 +22,19 @@ func TestProcessBaselineRestore(t *testing.T) {
 		}
 	}
 }
+
+func TestResetOnRestartPerDirectionRollback(t *testing.T) {
+	tracker := NewMetricsTracker(false)
+	tracker.Seed(map[string][2]int64{"u1": {1000, 50000}, "u2": {500, 800}})
+	// u1 upload rolled back (1000 -> 10) while download continued (50000 -> 50100); u2 vanished.
+	tracker.ResetOnRestart(map[string][2]int64{"u1": {10, 50100}})
+	h := NewTrafficHook(nil)
+	tracker.Apply(map[string][2]int64{"u1": {10, 50100}, "u2": {20, 30}}, h, "mieru-in")
+	delta := h.SnapshotDelta()["mieru-in"]
+	if got := delta["u1"]; got != [2]int64{10, 100} {
+		t.Fatalf("u1 delta = %v, want [10 100] (no download double-billing)", got)
+	}
+	if got := delta["u2"]; got != [2]int64{20, 30} {
+		t.Fatalf("u2 delta = %v, want [20 30]", got)
+	}
+}

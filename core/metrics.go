@@ -55,14 +55,25 @@ func (t *MetricsTracker) Baseline(pid int, start uint64) (panelapi.TrackerBaseli
 	return panelapi.TrackerBaseline{PID: pid, StartTime: start, Last: t.ExportBaseline()}, true
 }
 
-// ResetOnRestart preserves unaffected counters during a partial Xray reload.
+// ResetOnRestart preserves unaffected counters during a partial Xray reload or
+// mita proxy restart, resetting only missing users or individual directions
+// that actually dropped.
 func (t *MetricsTracker) ResetOnRestart(current map[string][2]int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for key, prev := range t.last {
-		if cur, ok := current[key]; !ok || cur[0] < prev[0] || cur[1] < prev[1] {
+		cur, ok := current[key]
+		if !ok {
 			delete(t.last, key)
+			continue
 		}
+		if cur[0] < prev[0] {
+			prev[0] = 0
+		}
+		if cur[1] < prev[1] {
+			prev[1] = 0
+		}
+		t.last[key] = prev
 	}
 }
 func (t *MetricsTracker) Apply(current map[string][2]int64, hook *TrafficHook, defaultTag string) {
