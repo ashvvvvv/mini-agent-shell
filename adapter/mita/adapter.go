@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -74,13 +75,14 @@ func (d Driver) NewEngine(opts core.AttachOptions, hook *core.TrafficHook) (core
 // `mita get metrics`) and optionally routes egress through the shell's local
 // SOCKS5 rate-limiting proxy.
 type Engine struct {
-	opts       core.AttachOptions
-	bin        string
-	inboundTag string
-	hook       *core.TrafficHook
-	runner     Runner
-	tracker    *MetricsTracker
-	procIDFn   func() (int, uint64)
+	opts          core.AttachOptions
+	bin           string
+	inboundTag    string
+	hook          *core.TrafficHook
+	runner        Runner
+	tracker       *MetricsTracker
+	procIDFn      func() (int, uint64)
+	markerWriteFn func(string, []byte, os.FileMode) error
 
 	mu             sync.Mutex
 	baseConfig     map[string]any
@@ -487,37 +489,71 @@ func (e *Engine) ExportTrackerBaseline() (panelapi.TrackerBaseline, bool) {
 	}
 	return e.tracker.Baseline(e.processIdentity())
 }
-func (e *Engine) pendingRestartMarkerPath() string {
-	if p := strings.TrimSpace(e.opts.ConfigPath); p != "" {
-		return p + ".mita-restart-pending"
+func (e *Engine) pendingRestartMarkerPaths() (primary, fallback string) {
+	cfgPath := strings.TrimSpace(e.opts.ConfigPath)
+	envPath := strings.TrimSpace(os.Getenv("MITA_CONFIG_FILE"))
+	sum := sha256.Sum256([]byte(
+		e.bin + "\x00" + e.inboundTag + "\x00" + cfgPath + "\x00" + envPath + "\x00" + strings.TrimSpace(os.Getenv("MITA_UDS_PATH")),
+	))
+	fallback = filepath.Join(os.TempDir(), "mini-agent-shell-mita-"+hex.EncodeToString(sum[:8])+".restart-pending")
+	if cfgPath != "" {
+		return cfgPath + ".mita-restart-pending", fallback
 	}
-	if p := strings.TrimSpace(os.Getenv("MITA_CONFIG_FILE")); p != "" {
-		return p + ".mita-restart-pending"
+	if envPath != "" {
+		return envPath + ".mita-restart-pending", fallback
 	}
-	sum := sha256.Sum256([]byte(e.bin + "\x00" + e.inboundTag + "\x00" + strings.TrimSpace(os.Getenv("MITA_UDS_PATH"))))
-	return filepath.Join(os.TempDir(), "mini-agent-shell-mita-"+hex.EncodeToString(sum[:8])+".restart-pending")
+	return fallback, ""
 }
 
 func (e *Engine) hasPendingRestartMarker() bool {
-	p := e.pendingRestartMarkerPath()
-	if p == "" {
-		return false
+	primary, fallback := e.pendingRestartMarkerPaths()
+	for _, p := range []string{primary, fallback} {
+		if p == "" {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return true
+		}
 	}
-	_, err := os.Stat(p)
-	return err == nil
+	return false
 }
 
 func (e *Engine) markPendingRestart() error {
-	p := e.pendingRestartMarkerPath()
-	if p == "" {
+	primary, fallback := e.pendingRestartMarkerPaths()
+	if primary == "" {
 		return nil
 	}
-	return os.WriteFile(p, []byte("1\n"), 0o600)
+	writeFn := e.markerWriteFn
+	if writeFn == nil {
+		writeFn = os.WriteFile
+	}
+	err := writeFn(primary, []byte("1\n"), 0o600)
+	if err == nil {
+		return nil
+	}
+	// Under systemd ProtectSystem=full/strict, /etc (where -config may live) is
+	// mounted read-only. Fall back to a deterministic temp marker only when the
+	// failure is read-only/permission AND primary is not an existing directory.
+	if fallback != "" && (isReadOnlyFS(err) || errors.Is(err, os.ErrPermission)) {
+		if info, statErr := os.Stat(primary); statErr == nil && info.IsDir() {
+			return err
+		}
+		if fbErr := writeFn(fallback, []byte("1\n"), 0o600); fbErr == nil {
+			return nil
+		} else {
+			return fmt.Errorf("primary %q (%v); fallback %q (%w)", primary, err, fallback, fbErr)
+		}
+	}
+	return err
 }
 
 func (e *Engine) clearPendingRestart() {
-	if p := e.pendingRestartMarkerPath(); p != "" {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	primary, fallback := e.pendingRestartMarkerPaths()
+	for _, p := range []string{primary, fallback} {
+		if p == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) && !isReadOnlyFS(err) && !errors.Is(err, os.ErrPermission) {
 			log.Printf("clear mita pending restart marker: %v", err)
 		}
 	}

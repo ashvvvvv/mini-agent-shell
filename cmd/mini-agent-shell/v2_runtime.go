@@ -1147,8 +1147,14 @@ func (r *v2Runtime) request() (panelapi.SyncRequest, error) {
 	if f, err := r.slots.Failure(); err != nil {
 		return q, err
 	} else if f != nil {
-		q.AgentFailedRev = f.TopologyRev
-		q.AgentFailedDigest = f.TopologyDigest
+		// Only report negative attestation for revisions newer than what the panel
+		// already considers acked. Reporting X-Agent-Failed-Rev <= AckedTopologyRev
+		// (e.g. after a same-rev digest drift on panel upgrade) triggers HTTP 409
+		// from the control plane and prevents automatic NextRetryAt recovery.
+		if f.TopologyRev > s.AckedTopologyRev {
+			q.AgentFailedRev = f.TopologyRev
+			q.AgentFailedDigest = f.TopologyDigest
+		}
 		if ok, _ := r.slots.ShouldAttemptTopology(f.TopologyRev, f.TopologyDigest, time.Now()); ok {
 			q.ETag = ""
 		}
@@ -1195,7 +1201,10 @@ func (r *v2Runtime) sync(ctx context.Context, push bool) (restart bool, err erro
 			return false, fmt.Errorf("unexpected sync identity")
 		}
 		same := v.TopologyRev == r.active.TopologyRev && v.TopologyDigest == r.active.TopologyDigest
-		allowed, _ := r.slots.ShouldAttemptTopology(v.TopologyRev, v.TopologyDigest, time.Now())
+		allowed, failLock := r.slots.ShouldAttemptTopology(v.TopologyRev, v.TopologyDigest, time.Now())
+		if same && failLock != nil && failLock.TopologyRev <= v.TopologyRev {
+			_ = r.slots.ClearFailureLock()
+		}
 		// Preserve the previous slot throughout a normal candidate transition.
 		if same || !allowed {
 			if err = r.applyHot(ctx, v); err != nil {

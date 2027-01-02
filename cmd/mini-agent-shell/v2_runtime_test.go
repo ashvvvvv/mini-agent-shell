@@ -573,3 +573,33 @@ func TestP314AttachedHandoffSamplesBeforeAndAfterRevocation(t *testing.T) {
 		t.Fatal("tail sample missing")
 	}
 }
+
+func TestSameRevDigestDriftFailureOmitsFailedRevHeader(t *testing.T) {
+	c := testOptions(t, "ssh")
+	r, err := newV2(t.Context(), c)
+	must(t, err)
+	r.box.State.AckedTopologyRev = 11
+	r.active = sshTopology(11, 2222)
+	r.active.TopologyDigest = "td_old"
+
+	// Record a failure on the same already-acked rev (different digest after panel upgrade).
+	drifted := sshTopology(11, 2222)
+	drifted.TopologyDigest = "td_new"
+	must(t, r.slots.RecordFailure(drifted, "configuration, startup or health probe failed"))
+
+	q, err := r.request()
+	must(t, err)
+	if q.AgentFailedRev != 0 || q.AgentFailedDigest != "" {
+		t.Fatalf("expected same-rev failure lock to omit X-Agent-Failed-Rev header, got rev=%d digest=%q", q.AgentFailedRev, q.AgentFailedDigest)
+	}
+
+	// Failure on a strictly newer rev must still be attested on the wire.
+	newer := sshTopology(12, 2222)
+	newer.TopologyDigest = "td_rev12"
+	must(t, r.slots.RecordFailure(newer, "configuration, startup or health probe failed"))
+	q2, err := r.request()
+	must(t, err)
+	if q2.AgentFailedRev != 12 || q2.AgentFailedDigest != "td_rev12" {
+		t.Fatalf("expected newer-rev failure lock to report X-Agent-Failed-Rev=12, got rev=%d digest=%q", q2.AgentFailedRev, q2.AgentFailedDigest)
+	}
+}

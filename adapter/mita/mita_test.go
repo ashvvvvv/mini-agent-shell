@@ -1331,3 +1331,88 @@ func TestMitaPureAttachEgressCrashAfterReplaceRecoversPendingRestart(t *testing.
 		t.Fatalf("expected Engine 2 in pure attach mode to complete stop+start via pending marker, got %v", runner2.calls)
 	}
 }
+
+func TestMitaPendingRestartMarkerFallsBackOnReadOnlyPrimary(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "server_config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{
+		"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+		"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+		"users": []
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := core.AttachOptions{
+		BinaryPath: "mita",
+		ConfigPath: cfgPath,
+	}
+	userMgr := core.NewUserManager(0)
+	runner1 := &fakeMitaRunner{
+		statusOutput:   "proxy status: RUNNING",
+		liveConfigJSON: `{"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}], "users": []}`,
+		metricsOutput:  `{}`,
+		stopErr:        fmt.Errorf("simulated crash before stop"),
+	}
+	eng1, err := NewEngineWithRunner(opts, core.NewTrafficHook(userMgr), runner1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, fallback := eng1.pendingRestartMarkerPaths()
+	t.Cleanup(func() { _ = os.Remove(fallback) })
+	eng1.markerWriteFn = func(path string, data []byte, perm os.FileMode) error {
+		if path == primary {
+			return fmt.Errorf("read-only /etc: %w", os.ErrPermission)
+		}
+		return os.WriteFile(path, data, perm)
+	}
+
+	if err := eng1.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := eng1.ApplyUsersByInbound(map[string][]panelapi.User{
+		"mieru-in": {{ID: 1, UUID: "u1"}},
+	}, nil); err == nil {
+		t.Fatal("expected simulated stop error")
+	}
+	if _, err := os.Stat(fallback); err != nil {
+		t.Fatalf("expected fallback temp marker to be written on read-only primary, got %v", err)
+	}
+
+	// Next Engine must detect fallback marker even when liveConfigJSON already matches baseConfig.
+	runner2 := &fakeMitaRunner{
+		statusOutput: "proxy status: RUNNING",
+		liveConfigJSON: `{
+			"portBindings": [{"portRange": "20000-20005", "protocol": "TCP"}],
+			"trafficPattern": {"lowEntropy": {"mode": "LOW_ENTROPY_MODE_40"}},
+			"users": []
+		}`,
+		metricsOutput: `{}`,
+	}
+	eng2, err := NewEngineWithRunner(opts, core.NewTrafficHook(userMgr), runner2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng2.markerWriteFn = eng1.markerWriteFn
+	if err := eng2.Start(); err != nil {
+		t.Fatalf("Engine 2 Start: %v", err)
+	}
+	if err := eng2.ApplyUsersByInbound(map[string][]panelapi.User{
+		"mieru-in": {{ID: 1, UUID: "u1"}},
+	}, nil); err != nil {
+		t.Fatalf("Engine 2 ApplyUsersByInbound: %v", err)
+	}
+	sawStopStart := false
+	for i := 0; i+1 < len(runner2.calls); i++ {
+		if strings.Join(runner2.calls[i], " ") == "stop" && strings.Join(runner2.calls[i+1], " ") == "start" {
+			sawStopStart = true
+			break
+		}
+	}
+	if !sawStopStart {
+		t.Fatalf("expected Engine 2 to complete stop+start via fallback marker, got %v", runner2.calls)
+	}
+	if _, err := os.Stat(fallback); !os.IsNotExist(err) {
+		t.Fatalf("expected fallback marker to be cleared after successful restart, got %v", err)
+	}
+}
